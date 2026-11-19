@@ -1,0 +1,16 @@
+[Unit]
+Description=Surplus Intelligence retry proxy for Claude Code
+
+[Container]
+Image=docker.io/envoyproxy/envoy:v1.39.6
+ContainerName=surplus-retry
+PublishPort=127.0.0.1:4000:4000
+Volume=%h/.config/surplus-envoy.yaml:/etc/envoy/envoy.yaml:ro,Z
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=120s
+
+[Install]
+WantedBy=default.target

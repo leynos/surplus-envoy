@@ -99,6 +99,14 @@ static_resources:
                 "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
                 default_source_code:
                   inline_string: |
+                    -- The filter must read error bodies as plain text.
+                    function envoy_on_request(handle)
+                      handle:headers():replace("accept-encoding", "identity")
+                    end
+
+                    -- Surplus wraps the backend's error as a JSON string in
+                    -- `message`, so its quotes arrive escaped (\"reasoning\");
+                    -- match the bare words.
                     function envoy_on_response(handle)
                       if handle:headers():get(":status") ~= "400" then
                         return
@@ -109,9 +117,13 @@ static_resources:
                       end
                       local text = body:getBytes(0, body:length())
                       if text:find("extra_forbidden", 1, true)
-                          and text:find('"reasoning"', 1, true) then
+                          and text:find("reasoning", 1, true) then
                         handle:logWarn("retrying Surplus 400 for rejected reasoning field")
                         handle:headers():replace(":status", "503")
+                      else
+                        handle:logWarn("passing Surplus 400 through: "
+                          .. (handle:headers():get("content-encoding") or "plain")
+                          .. " " .. text:sub(1, 300))
                       end
                     end
             - name: envoy.filters.http.upstream_codec

@@ -9,6 +9,13 @@
 /// Text that marks a stream which failed before any seller produced output.
 pub const NO_SELLERS: &[u8] = b"No available sellers";
 
+/// Release a held stream unchanged once it has been held this long without
+/// a decision. Nothing reaches the client while a stream is held, so Envoy's
+/// stream idle timeout (300 s by default) would otherwise end a long seller
+/// search with a local 504 that is never retried. Releasing first lets the
+/// heartbeats through, and they keep the stream alive.
+pub const MAX_HOLD_SECS: u64 = 240;
+
 /// Release a held stream once this many bytes have arrived without a
 /// decision. Heartbeats are a few bytes each, so this is only a safety valve
 /// that bounds the memory one held stream can use.
@@ -24,6 +31,8 @@ pub enum Verdict {
     Pass,
     /// The first event is a no-sellers error. Present it as retryable.
     NoSellers,
+    /// The first event is some other error. Release it unchanged, but log it.
+    OtherError,
 }
 
 /// Classify the buffered start of an event stream.
@@ -39,6 +48,8 @@ pub fn classify(prefix: &[u8]) -> Verdict {
         if line.starts_with(b"data:") {
             return if contains(line, NO_SELLERS) {
                 Verdict::NoSellers
+            } else if is_error_event(line) {
+                Verdict::OtherError
             } else {
                 Verdict::Pass
             };
@@ -62,6 +73,15 @@ pub fn classify(prefix: &[u8]) -> Verdict {
 #[must_use]
 pub fn within_budget(started_at: Option<u64>, now: u64, budget_secs: u64) -> bool {
     started_at.is_some_and(|start| now.saturating_sub(start) < budget_secs)
+}
+
+/// Whether an SSE `data:` line, or any chunk, carries an error event.
+///
+/// Matches the event's `"type":"error"` field rather than the bare word
+/// `error`, which ordinary model output can contain.
+#[must_use]
+pub fn is_error_event(chunk: &[u8]) -> bool {
+    contains(chunk, br#""type":"error""#)
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -97,6 +117,10 @@ mod tests {
     )]
     #[case::other_error(
         b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n",
+        Verdict::OtherError
+    )]
+    #[case::content_mentioning_error_is_not_an_error(
+        b"data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"the \\\"error\\\" field\"}}\n",
         Verdict::Pass
     )]
     #[case::later_no_sellers_is_not_first_event(
@@ -112,6 +136,14 @@ mod tests {
         let prefix = b": heartbeat\n\n".repeat(MAX_HELD_BYTES / 13 + 1);
         assert!(prefix.len() >= MAX_HELD_BYTES);
         assert_eq!(classify(&prefix), Verdict::Pass);
+    }
+
+    #[rstest]
+    #[case::error_event(b"data: {\"type\":\"error\",\"error\":{}}\n", true)]
+    #[case::delta(b"data: {\"type\":\"content_block_delta\"}\n", false)]
+    #[case::bare_word(b"data: {\"text\":\"error\"}\n", false)]
+    fn recognises_error_events(#[case] chunk: &[u8], #[case] expected: bool) {
+        assert_eq!(is_error_event(chunk), expected);
     }
 
     #[rstest]

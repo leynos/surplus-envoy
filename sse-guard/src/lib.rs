@@ -6,7 +6,9 @@
 //! headers and buffers the leading heartbeats until the first `data:` line.
 //! If that line is a no-sellers error and the retry budget allows, the
 //! status becomes 503 so the route's 5xx retry policy tries again; otherwise
-//! the held prefix is released unchanged and the rest streams through.
+//! the held prefix is released unchanged and the rest streams through. A
+//! stream held for `MAX_HOLD_SECS` without a decision is also released, so
+//! Envoy's stream idle timeout cannot fire while nothing reaches the client.
 //!
 //! Holding headers while reading the body needs the Wasm filter's
 //! `allow_on_headers_stop_iteration: true`; without it Envoy turns the
@@ -22,7 +24,9 @@ mod filter {
     use proxy_wasm::traits::{Context, HttpContext};
     use proxy_wasm::types::{Action, LogLevel};
 
-    use crate::classify::{MAX_HELD_BYTES, Verdict, classify, within_budget};
+    use crate::classify::{
+        MAX_HELD_BYTES, MAX_HOLD_SECS, Verdict, classify, is_error_event, within_budget,
+    };
 
     /// Stop retrying no-sellers failures after this many seconds, so one more
     /// attempt of a few minutes still ends inside Claude Code's ten-minute
@@ -46,6 +50,10 @@ mod filter {
     struct Guard {
         started_at: Option<u64>,
         holding: bool,
+        /// When this attempt's response headers were paused.
+        held_since: Option<u64>,
+        /// Whether an error after release has been logged; one is enough.
+        logged_late_error: bool,
     }
 
     impl Guard {
@@ -55,10 +63,34 @@ mod filter {
                 .map_or(0, |elapsed| elapsed.as_secs())
         }
 
+        /// Log the first error event that arrives after the stream was
+        /// released. By then the status has gone, so it cannot be retried,
+        /// but the log records the exact shape for a future rule.
+        fn log_late_error(&mut self, body_size: usize) {
+            if self.logged_late_error || body_size == 0 {
+                return;
+            }
+            let chunk = self
+                .get_http_response_body(0, body_size.min(MAX_HELD_BYTES))
+                .unwrap_or_default();
+            if is_error_event(&chunk) {
+                self.logged_late_error = true;
+                warn(&format!(
+                    "Surplus stream failed after release: {}",
+                    shown(&chunk)
+                ));
+            }
+        }
+
         fn release(&mut self) -> Action {
             self.holding = false;
             Action::Continue
         }
+    }
+
+    /// The first 300 bytes of `bytes`, for a log line.
+    fn shown(bytes: &[u8]) -> String {
+        String::from_utf8_lossy(&bytes[..bytes.len().min(300)]).into_owned()
     }
 
     fn warn(message: &str) {
@@ -89,18 +121,27 @@ mod filter {
                 return Action::Continue;
             }
             self.holding = true;
+            self.held_since = Some(self.now());
             Action::Pause
         }
 
         fn on_http_response_body(&mut self, body_size: usize, end_of_stream: bool) -> Action {
             if !self.holding {
+                self.log_late_error(body_size);
                 return Action::Continue;
             }
             let prefix = self
                 .get_http_response_body(0, body_size.min(MAX_HELD_BYTES))
                 .unwrap_or_default();
             match classify(&prefix) {
-                Verdict::NeedMore if !end_of_stream && body_size < MAX_HELD_BYTES => Action::Pause,
+                Verdict::NeedMore if !end_of_stream && body_size < MAX_HELD_BYTES => {
+                    if within_budget(self.held_since, self.now(), MAX_HOLD_SECS) {
+                        Action::Pause
+                    } else {
+                        warn("releasing Surplus stream held too long without an event");
+                        self.release()
+                    }
+                }
                 Verdict::NoSellers
                     if within_budget(self.started_at, self.now(), RETRY_BUDGET_SECS) =>
                 {
@@ -112,11 +153,10 @@ mod filter {
                     warn("passing Surplus no-sellers stream through: retry budget spent");
                     self.release()
                 }
-                Verdict::Pass if prefix.windows(7).any(|w| w == b"\"error\"") => {
-                    let shown = &prefix[..prefix.len().min(300)];
+                Verdict::OtherError => {
                     warn(&format!(
                         "passing Surplus stream error through: {}",
-                        String::from_utf8_lossy(shown)
+                        shown(&prefix)
                     ));
                     self.release()
                 }

@@ -13,6 +13,11 @@ static_resources:
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                 stat_prefix: claude_code
+                # sse_guard sends nothing downstream while it holds a stream,
+                # and releases it after 240 s. Keep the idle timeout well above
+                # that so Envoy never ends a held stream with a local 504,
+                # which it does not retry.
+                stream_idle_timeout: 600s
                 # One record per Claude Code request, after the final response.
                 access_log:
                   - name: envoy.access_loggers.stdout

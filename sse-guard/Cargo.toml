@@ -3,6 +3,7 @@ name = "sse-guard"
 version = "0.1.0"
 edition = "2024"
 publish = false
+license = "ISC"
 description = "Envoy upstream Wasm filter that retries Surplus streams whose first event says no seller is available"
 
 [lib]

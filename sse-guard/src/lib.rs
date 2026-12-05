@@ -25,7 +25,8 @@ mod filter {
     use proxy_wasm::types::{Action, LogLevel};
 
     use crate::classify::{
-        MAX_HELD_BYTES, MAX_HOLD_SECS, Verdict, classify, is_error_event, within_budget,
+        MAX_HELD_BYTES, MAX_HOLD_SECS, Verdict, classify, first_data_line, is_error_event,
+        within_budget,
     };
 
     /// Stop retrying no-sellers failures after this many seconds, so one more
@@ -90,7 +91,8 @@ mod filter {
 
     /// The first 300 bytes of `bytes`, for a log line.
     fn shown(bytes: &[u8]) -> String {
-        String::from_utf8_lossy(&bytes[..bytes.len().min(300)]).into_owned()
+        // One log line per event: newlines would split it in the journal.
+        String::from_utf8_lossy(&bytes[..bytes.len().min(300)]).replace('\n', "\\n")
     }
 
     fn warn(message: &str) {
@@ -142,21 +144,33 @@ mod filter {
                         self.release()
                     }
                 }
-                Verdict::NoSellers
-                    if within_budget(self.started_at, self.now(), RETRY_BUDGET_SECS) =>
-                {
-                    warn("retrying Surplus stream that found no available sellers");
-                    self.set_http_response_header(":status", Some("503"));
-                    self.release()
-                }
-                Verdict::NoSellers => {
-                    warn("passing Surplus no-sellers stream through: retry budget spent");
+                retryable @ (Verdict::NoSellers | Verdict::RejectedContent) => {
+                    let what = if retryable == Verdict::NoSellers {
+                        "found no available sellers"
+                    } else {
+                        "rejected list-form message content"
+                    };
+                    if within_budget(self.started_at, self.now(), RETRY_BUDGET_SECS) {
+                        warn(&format!("retrying Surplus stream that {what}"));
+                        self.set_http_response_header(":status", Some("503"));
+                    } else {
+                        warn(&format!(
+                            "passing Surplus stream that {what} through: retry budget spent"
+                        ));
+                    }
                     self.release()
                 }
                 Verdict::OtherError => {
                     warn(&format!(
                         "passing Surplus stream error through: {}",
-                        shown(&prefix)
+                        shown(first_data_line(&prefix).unwrap_or(&prefix))
+                    ));
+                    self.release()
+                }
+                Verdict::Unrecognised => {
+                    warn(&format!(
+                        "passing Surplus stream with an unrecognised first event: {}",
+                        shown(first_data_line(&prefix).unwrap_or(&prefix))
                     ));
                     self.release()
                 }

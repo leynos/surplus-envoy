@@ -9,6 +9,12 @@
 /// Text that marks a stream which failed before any seller produced output.
 pub const NO_SELLERS: &[u8] = b"No available sellers";
 
+/// Texts that together mark a backend that rejected list-form message
+/// `content`. Other backends accept the same request, so it is worth
+/// retrying. Surplus sends this either as a 400, which the Lua filter
+/// handles, or as the first event of a 200 stream, handled here.
+pub const REJECTED_CONTENT: [&[u8]; 2] = [b"string_type", b"Input should be a valid string"];
+
 /// Release a held stream unchanged once it has been held this long without
 /// a decision. Nothing reaches the client while a stream is held, so Envoy's
 /// stream idle timeout (300 s by default) would otherwise end a long seller
@@ -26,13 +32,19 @@ pub const MAX_HELD_BYTES: usize = 64 * 1024;
 pub enum Verdict {
     /// Only comments, blank lines or non-data fields so far; keep holding.
     NeedMore,
-    /// The first event carries data that is not a no-sellers error, or the
-    /// prefix grew too large to keep holding. Release the stream unchanged.
+    /// The first event is an ordinary start (`message_start` or `ping`), or
+    /// the prefix grew too large to keep holding. Release it unchanged.
     Pass,
     /// The first event is a no-sellers error. Present it as retryable.
     NoSellers,
+    /// The first event rejects list-form message content. Present it as
+    /// retryable.
+    RejectedContent,
     /// The first event is some other error. Release it unchanged, but log it.
     OtherError,
+    /// The first event is neither an ordinary start nor a known error.
+    /// Release it unchanged, but log it so its shape can be studied.
+    Unrecognised,
 }
 
 /// Classify the buffered start of an event stream.
@@ -46,13 +58,7 @@ pub fn classify(prefix: &[u8]) -> Verdict {
         let line = &rest[..end];
         rest = &rest[end + 1..];
         if line.starts_with(b"data:") {
-            return if contains(line, NO_SELLERS) {
-                Verdict::NoSellers
-            } else if is_error_event(line) {
-                Verdict::OtherError
-            } else {
-                Verdict::Pass
-            };
+            return classify_first_data(line);
         }
         // Blank lines, `: heartbeat` comments and fields such as
         // `event: error` come before the data that decides the stream.
@@ -61,6 +67,31 @@ pub fn classify(prefix: &[u8]) -> Verdict {
         Verdict::Pass
     } else {
         Verdict::NeedMore
+    }
+}
+
+/// The first complete `data:` line in `prefix`, if one has arrived.
+#[must_use]
+pub fn first_data_line(prefix: &[u8]) -> Option<&[u8]> {
+    // Only lines ended by a newline are complete; drop the trailing fragment.
+    let complete = &prefix[..prefix.iter().rposition(|&b| b == b'\n')?];
+    complete
+        .split(|&b| b == b'\n')
+        .find(|line| line.starts_with(b"data:"))
+}
+
+/// Classify the first `data:` line of a stream.
+fn classify_first_data(line: &[u8]) -> Verdict {
+    if contains(line, NO_SELLERS) {
+        Verdict::NoSellers
+    } else if REJECTED_CONTENT.iter().all(|text| contains(line, text)) {
+        Verdict::RejectedContent
+    } else if is_error_event(line) {
+        Verdict::OtherError
+    } else if has_type(line, b"message_start") || has_type(line, b"ping") {
+        Verdict::Pass
+    } else {
+        Verdict::Unrecognised
     }
 }
 
@@ -81,7 +112,36 @@ pub fn within_budget(started_at: Option<u64>, now: u64, budget_secs: u64) -> boo
 /// `error`, which ordinary model output can contain.
 #[must_use]
 pub fn is_error_event(chunk: &[u8]) -> bool {
-    contains(chunk, br#""type":"error""#)
+    has_type(chunk, b"error")
+}
+
+/// Whether `chunk` contains a JSON `"type"` member whose value is `name`,
+/// allowing whitespace around the colon, as in `"type": "ping"`.
+fn has_type(chunk: &[u8], name: &[u8]) -> bool {
+    const KEY: &[u8] = b"\"type\"";
+    let mut rest = chunk;
+    while let Some(at) = find(rest, KEY) {
+        rest = &rest[at + KEY.len()..];
+        let value = rest.trim_ascii_start();
+        let Some(value) = value.strip_prefix(b":") else {
+            continue;
+        };
+        let value = value.trim_ascii_start();
+        if let Some(value) = value.strip_prefix(b"\"")
+            && value
+                .strip_prefix(name)
+                .is_some_and(|tail| tail.starts_with(b"\""))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -115,13 +175,27 @@ mod tests {
         b": heartbeat\n\nevent: message_start\ndata: {\"type\":\"message_start\"}\n\n",
         Verdict::Pass
     )]
+    #[case::rejected_content_in_stream(
+        b"data: {\"detail\":[{\"type\":\"string_type\",\"loc\":[\"body\",\"messages\",19,\"user\",\"content\",\"str\"],\"msg\":\"Input should be a valid string\"}]}\n",
+        Verdict::RejectedContent
+    )]
+    #[case::rejected_content_as_error_event(
+        b"event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"[{'type': 'string_type', 'msg': 'Input should be a valid string'}]\"}}\n",
+        Verdict::RejectedContent
+    )]
+    #[case::spaced_ping(b"event: ping\ndata: {\"type\": \"ping\"}\n", Verdict::Pass)]
+    #[case::spaced_error(
+        b"data: {\"type\": \"error\", \"error\": {\"type\": \"overloaded_error\"}}\n",
+        Verdict::OtherError
+    )]
+    #[case::unrecognised(b"data: {\"detail\":\"something new\"}\n", Verdict::Unrecognised)]
     #[case::other_error(
         b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n",
         Verdict::OtherError
     )]
     #[case::content_mentioning_error_is_not_an_error(
         b"data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"the \\\"error\\\" field\"}}\n",
-        Verdict::Pass
+        Verdict::Unrecognised
     )]
     #[case::later_no_sellers_is_not_first_event(
         b"data: {\"type\":\"message_start\"}\n\ndata: No available sellers\n\n",
@@ -136,6 +210,14 @@ mod tests {
         let prefix = b": heartbeat\n\n".repeat(MAX_HELD_BYTES / 13 + 1);
         assert!(prefix.len() >= MAX_HELD_BYTES);
         assert_eq!(classify(&prefix), Verdict::Pass);
+    }
+
+    #[rstest]
+    #[case::after_heartbeats(b": ping\n\nevent: x\ndata: {\"a\":1}\n\n", Some(&b"data: {\"a\":1}"[..]))]
+    #[case::incomplete(b": ping\n\ndata: {\"a\"", None)]
+    #[case::none(b": ping\n\n", None)]
+    fn finds_first_data_line(#[case] prefix: &[u8], #[case] expected: Option<&[u8]>) {
+        assert_eq!(first_data_line(prefix), expected);
     }
 
     #[rstest]

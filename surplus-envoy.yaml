@@ -83,10 +83,12 @@ static_resources:
             max_retries: 256
       # Upstream filters run on every attempt, before the router decides whether
       # to retry. Surplus sometimes routes a request to a backend that rejects
-      # the `reasoning` field Surplus itself adds, answering 400 while other
-      # requests succeed. Present that one 400 as a 503 so the 5xx retry policy
-      # tries again; every other 400 passes through untouched. Only 400 bodies
-      # are read, so streamed 200 responses are never buffered.
+      # the `reasoning` field Surplus itself adds, or that accepts a user
+      # message's `content` only as a plain string, not a list of blocks,
+      # answering 400 while other backends accept the same request. Present
+      # those 400s as 503s so the 5xx retry policy tries again; every other
+      # 400 passes through untouched. Only 400 bodies are read, so streamed
+      # 200 responses are never buffered.
       typed_extension_protocol_options:
         envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
           "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
@@ -119,6 +121,11 @@ static_resources:
                       if text:find("extra_forbidden", 1, true)
                           and text:find("reasoning", 1, true) then
                         handle:logWarn("retrying Surplus 400 for rejected reasoning field")
+                        handle:headers():replace(":status", "503")
+                      elseif text:find("string_type", 1, true)
+                          and text:find("content", 1, true)
+                          and text:find("Input should be a valid string", 1, true) then
+                        handle:logWarn("retrying Surplus 400 for list-form message content")
                         handle:headers():replace(":status", "503")
                       else
                         handle:logWarn("passing Surplus 400 through: "

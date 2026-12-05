@@ -6,6 +6,8 @@ Image=docker.io/envoyproxy/envoy:v1.39.6
 ContainerName=surplus-retry
 PublishPort=127.0.0.1:4000:4000
 Volume=%h/.config/surplus-envoy.yaml:/etc/envoy/envoy.yaml:ro,Z
+# Built by `make build` from sse-guard/; see surplus-envoy.yaml.
+Volume=%h/.config/surplus-sse-guard.wasm:/etc/envoy/sse_guard.wasm:ro,Z
 
 [Service]
 Restart=on-failure

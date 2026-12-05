@@ -1,0 +1,21 @@
+[package]
+name = "sse-guard"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Envoy upstream Wasm filter that retries Surplus streams whose first event says no seller is available"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+proxy-wasm = "0.2.5"
+
+[dev-dependencies]
+rstest = "0.29.1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"

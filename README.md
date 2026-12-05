@@ -1,0 +1,159 @@
+# surplus-envoy
+
+*A local Envoy proxy that quietly retries the Surplus Intelligence failures
+Claude Code would otherwise give up on.*
+
+Claude Code talks to `http://127.0.0.1:4000`; the proxy forwards each request
+to `https://api.surplusintelligence.ai/anthropic/` and retries the responses
+that a second attempt usually fixes.
+
+> **This is a worked example, not an installable tool.** It is written for
+> Rocky Linux 10, running as a rootless Podman container through Quadlet and
+> a systemd user unit. It is not packaged, and installing it as-is is not
+> supported. To use it, point Claude, Codex or a similar coding agent at this
+> repository and ask it to adapt the setup to your own system.
+
+______________________________________________________________________
+
+## Why surplus-envoy?
+
+Surplus routes each request to one of many backends, and some failures depend
+only on which backend answered. Claude Code ends the turn on the first one.
+The proxy retries these, with exponential backoff from 2 s to 30 s and up to
+12 retries:
+
+- **Transient errors**: any 5xx, connection failures, `404` and `429`.
+- **Rejected `reasoning` field**: a `400` whose body names `extra_forbidden`
+  and `reasoning`, from a backend that rejects the field Surplus itself adds.
+- **List-form message content**: a `400` with `string_type` and
+  `Input should be a valid string`, from a backend that accepts a message's
+  `content` only as a plain string.
+- **No available sellers**: Surplus answers `200 text/event-stream` straight
+  away, sends heartbeats while it looks for a seller, and only then reports
+  "No available sellers" as the first event. By then the status line has gone,
+  so an ordinary retry policy cannot act on it.
+
+Every other `400`, such as an over-long prompt, still fails immediately.
+
+______________________________________________________________________
+
+## How it runs on Rocky 10
+
+The steps below are reference material: they record how the proxy is built
+and run on the Rocky Linux 10 host it was written for. Treat them as a
+starting point for your coding agent rather than as install instructions.
+
+### Requirements
+
+- Rootless Podman with Quadlet support (systemd user services).
+- Rust with the `wasm32-wasip1` target: `rustup target add wasm32-wasip1`.
+  The crate uses the 2024 edition.
+- `make`.
+
+### Build the filter
+
+```bash
+make build
+```
+
+This compiles the `sse-guard` Wasm filter to
+`sse-guard/target/wasm32-wasip1/release/sse_guard.wasm`.
+
+### Install and start the user service
+
+The quadlet mounts the config and filter from `~/.config`, so copy all three
+files into place:
+
+```bash
+cp surplus-envoy.yaml ~/.config/surplus-envoy.yaml
+cp sse-guard/target/wasm32-wasip1/release/sse_guard.wasm \
+  ~/.config/surplus-sse-guard.wasm
+mkdir -p ~/.config/containers/systemd
+cp surplus-retry.container ~/.config/containers/systemd/
+systemctl --user daemon-reload
+systemctl --user start surplus-retry
+```
+
+The container publishes port 4000 on `127.0.0.1` only. Its `[Install]`
+section has `WantedBy=default.target`, so the service also starts with your
+user session. After changing the config or filter, copy it again and run
+`systemctl --user restart surplus-retry`.
+
+### Point Claude Code at the proxy
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:4000
+claude
+```
+
+Keep supplying your Surplus credentials as you do now: the proxy forwards
+request headers unchanged and does not log them.
+
+### Read the logs
+
+```bash
+journalctl --user -u surplus-retry
+```
+
+The container logs to the journal, so the logs survive container restarts.
+Envoy writes one JSON record per Claude Code request (`"kind":"downstream"`)
+and one per upstream attempt (`"kind":"upstream"`), so retries are easy to
+count. Each rewritten or passed-through error is also logged as a warning.
+
+______________________________________________________________________
+
+## How it works
+
+- **Retry policy**: the route in `surplus-envoy.yaml` retries on `5xx`,
+  `connect-failure`, `404` and `429`. The cluster allows up to 256 concurrent
+  retries, since Envoy's default of 3 left most outage `404`s unretried.
+- **Lua upstream filter**: runs on every attempt before the router's retry
+  decision. It reads only `400` bodies and rewrites the two backend-specific
+  rejections above to `503`, so the `5xx` policy retries them. It asks for
+  `identity` encoding so a compressed body cannot hide the match.
+- **`sse-guard` Wasm filter**: for a `200 text/event-stream` response it holds
+  the headers and buffers heartbeats until the first `data:` line. A
+  no-sellers error has its status rewritten to `503`; any other stream is
+  released unchanged and streams as normal. It stops retrying 300 s after the
+  request began, so one more attempt still ends inside Claude Code's
+  ten-minute request timeout. At most 64 KiB is held per stream.
+
+______________________________________________________________________
+
+## Development
+
+The Makefile wraps the gates. Run them all before committing:
+
+```bash
+make all
+```
+
+| Target      | What it does                                               |
+| ----------- | ---------------------------------------------------------- |
+| `build`     | Build the Wasm filter (release, `wasm32-wasip1`)           |
+| `test`      | Run the classifier unit tests                              |
+| `lint`      | Run Clippy on the host and Wasm builds, denying warnings   |
+| `fmt`       | Format the Rust sources                                    |
+| `check-fmt` | Check Rust formatting                                      |
+| `validate`  | Validate `surplus-envoy.yaml` with the built filter        |
+| `clean`     | Remove the Cargo build output                              |
+
+*Table 1: Makefile targets.*
+
+`validate` runs Envoy's own config check inside the
+`docker.io/envoyproxy/envoy:v1.39.6` image, the same image the quadlet uses.
+`make all` runs `check-fmt`, `lint`, `test`, `build` and `validate`.
+
+______________________________________________________________________
+
+## Licence
+
+ISC — see [LICENSE](LICENSE) for details.
+
+______________________________________________________________________
+
+## Contributing
+
+Spotted a new Surplus failure that a retry would fix? Contributions are
+welcome. Please include the response that triggered it (with credentials
+removed) and make sure `make all` passes.

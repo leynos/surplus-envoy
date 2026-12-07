@@ -144,11 +144,13 @@ mod filter {
                         self.release()
                     }
                 }
-                retryable @ (Verdict::NoSellers | Verdict::RejectedContent) => {
-                    let what = if retryable == Verdict::NoSellers {
-                        "found no available sellers"
-                    } else {
-                        "rejected list-form message content"
+                retryable @ (Verdict::NoSellers
+                | Verdict::RejectedContent
+                | Verdict::RejectedWithoutReason) => {
+                    let what = match retryable {
+                        Verdict::NoSellers => "found no available sellers",
+                        Verdict::RejectedContent => "rejected list-form message content",
+                        _ => "was rejected upstream with an unexplained 422",
                     };
                     if within_budget(self.started_at, self.now(), RETRY_BUDGET_SECS) {
                         warn(&format!("retrying Surplus stream that {what}"));

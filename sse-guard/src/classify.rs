@@ -15,6 +15,15 @@ pub const NO_SELLERS: &[u8] = b"No available sellers";
 /// handles, or as the first event of a 200 stream, handled here.
 pub const REJECTED_CONTENT: [&[u8]; 2] = [b"string_type", b"Input should be a valid string"];
 
+/// Texts that together mark a backend that refused the request with an
+/// unexplained 422. Surplus reports it as "upstream rejected the request
+/// (HTTP 422 Unprocessable Entity) without a reason"; the same request
+/// succeeds on another backend, so it is worth retrying. Like the content
+/// rejection, it arrives either as a 400 (the Lua filter) or as the first
+/// event of a 200 stream (here).
+pub const REJECTED_WITHOUT_REASON: [&[u8]; 2] =
+    [b"HTTP 422 Unprocessable Entity", b"without a reason"];
+
 /// Release a held stream unchanged once it has been held this long without
 /// a decision. Nothing reaches the client while a stream is held, so Envoy's
 /// stream idle timeout (300 s by default) would otherwise end a long seller
@@ -40,6 +49,9 @@ pub enum Verdict {
     /// The first event rejects list-form message content. Present it as
     /// retryable.
     RejectedContent,
+    /// The first event is an unexplained upstream 422. Present it as
+    /// retryable.
+    RejectedWithoutReason,
     /// The first event is some other error. Release it unchanged, but log it.
     OtherError,
     /// The first event is neither an ordinary start nor a known error.
@@ -86,6 +98,11 @@ fn classify_first_data(line: &[u8]) -> Verdict {
         Verdict::NoSellers
     } else if REJECTED_CONTENT.iter().all(|text| contains(line, text)) {
         Verdict::RejectedContent
+    } else if REJECTED_WITHOUT_REASON
+        .iter()
+        .all(|text| contains(line, text))
+    {
+        Verdict::RejectedWithoutReason
     } else if is_error_event(line) {
         Verdict::OtherError
     } else if has_type(line, b"message_start") || has_type(line, b"ping") {
@@ -182,6 +199,18 @@ mod tests {
     #[case::rejected_content_as_error_event(
         b"event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"[{'type': 'string_type', 'msg': 'Input should be a valid string'}]\"}}\n",
         Verdict::RejectedContent
+    )]
+    #[case::rejected_without_reason_in_stream(
+        b"data: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"upstream rejected the request (HTTP 422 Unprocessable Entity) without a reason\"}}\n",
+        Verdict::RejectedWithoutReason
+    )]
+    #[case::rejected_without_reason_with_support_note(
+        b"event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"upstream rejected the request (HTTP 422 Unprocessable Entity) without a reason. Unusual bug? Email support\"}}\n",
+        Verdict::RejectedWithoutReason
+    )]
+    #[case::explained_422_is_not_retried(
+        b"data: {\"type\":\"error\",\"error\":{\"message\":\"upstream rejected the request (HTTP 422 Unprocessable Entity): max_tokens too large\"}}\n",
+        Verdict::OtherError
     )]
     #[case::spaced_ping(b"event: ping\ndata: {\"type\": \"ping\"}\n", Verdict::Pass)]
     #[case::spaced_error(

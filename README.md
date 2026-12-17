@@ -19,8 +19,8 @@ ______________________________________________________________________
 
 Surplus routes each request to one of many backends, and some failures depend
 only on which backend answered. Claude Code ends the turn on the first one.
-The proxy retries these, with exponential backoff from 2 s to 30 s and up to
-12 retries:
+The proxy retries these, with jittered exponential backoff from 2 s to 30 s
+and up to 20 retries, about four and a half minutes on average:
 
 - **Transient errors**: any 5xx, connection failures, `404` and `429`.
 - **Rejected `reasoning` field**: a `400` whose body names `extra_forbidden`
@@ -32,6 +32,12 @@ The proxy retries these, with exponential backoff from 2 s to 30 s and up to
   away, sends heartbeats while it looks for a seller, and only then reports
   "No available sellers" as the first event. By then the status line has gone,
   so an ordinary retry policy cannot act on it.
+- **A reply that is not a Message**: when its stream fails, Claude Code
+  retries once without streaming. Surplus has answered that request with
+  `200 application/json` and a body that is not a Message, which Claude Code
+  rejects as "body is JSON but not a Message". The filter holds the reply
+  until its body shows `"type":"message"`, and turns a complete body without
+  one, including an empty one, into a `503`.
 
 Every other `400`, such as an over-long prompt, still fails immediately.
 
@@ -116,7 +122,11 @@ ______________________________________________________________________
   no-sellers error has its status rewritten to `503`; any other stream is
   released unchanged and streams as normal. It stops retrying 300 s after the
   request began, so one more attempt still ends inside Claude Code's
-  ten-minute request timeout. At most 64 KiB is held per stream.
+  ten-minute request timeout. At most 64 KiB is held per stream. For a
+  non-streaming `200 application/json` reply to `POST /v1/messages` it holds
+  the headers until the body shows `"type":"message"`; a complete body
+  without one becomes a `503` within the same budget, and its first 300
+  bytes are logged so new failure shapes can be studied.
 
 ______________________________________________________________________
 

@@ -112,6 +112,50 @@ fn classify_first_data(line: &[u8]) -> Verdict {
     }
 }
 
+/// What to do with the held start of a non-streaming `200 application/json`
+/// reply to `POST /v1/messages`.
+///
+/// Claude Code falls back to a non-streaming request when its stream fails.
+/// Surplus has answered that request with `200` and a JSON body that is not
+/// a Message, which Claude Code rejects as "body is JSON but not a Message"
+/// and ends the turn. The status line is still held, so it can be retried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonVerdict {
+    /// No `"type":"message"` member yet and the body is not complete.
+    NeedMore,
+    /// The body is a Message, or grew too large to keep holding.
+    Pass,
+    /// The whole body arrived and it is not a Message. Present it as
+    /// retryable.
+    NotAMessage,
+}
+
+/// Classify the buffered start of a non-streaming JSON reply.
+///
+/// A Message carries a top-level `"type":"message"` member; an error object
+/// carries `"type":"error"` and nested members such as `"message":"..."`,
+/// whose key is never a `type` value, so the two cannot be confused.
+#[must_use]
+pub fn classify_json(prefix: &[u8], complete: bool) -> JsonVerdict {
+    if has_type(prefix, b"message") || prefix.len() >= MAX_HELD_BYTES {
+        JsonVerdict::Pass
+    } else if complete {
+        JsonVerdict::NotAMessage
+    } else {
+        JsonVerdict::NeedMore
+    }
+}
+
+/// Whether an upstream request path is the Messages endpoint, after the
+/// route's `/anthropic/` prefix rewrite and ignoring any query string such
+/// as `?beta=true`. `count_tokens` and other endpoints return other shapes.
+#[must_use]
+pub fn is_messages_path(path: &str) -> bool {
+    path.split('?')
+        .next()
+        .is_some_and(|path| path.ends_with("/v1/messages"))
+}
+
 /// Whether a stream may be retried, given when the downstream request began
 /// and the retry time budget, both in whole seconds since the Unix epoch.
 ///
@@ -269,5 +313,43 @@ mod tests {
         #[case] expected: bool,
     ) {
         assert_eq!(within_budget(started_at, now, 300), expected);
+    }
+
+    #[rstest]
+    #[case::message(
+        b"{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\"}",
+        true,
+        JsonVerdict::Pass
+    )]
+    #[case::message_spaced_partial(
+        b"{\"id\": \"msg_1\", \"type\": \"message\", \"content\": [",
+        false,
+        JsonVerdict::Pass
+    )]
+    #[case::error_object(b"{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"No available sellers\"}}", true, JsonVerdict::NotAMessage)]
+    #[case::bare_error(b"{\"error\":\"upstream failed\"}", true, JsonVerdict::NotAMessage)]
+    #[case::empty_body(b"", true, JsonVerdict::NotAMessage)]
+    #[case::partial_without_type(b"{\"id\":\"msg_1\",\"content\":[", false, JsonVerdict::NeedMore)]
+    fn classifies_json_reply(
+        #[case] prefix: &[u8],
+        #[case] complete: bool,
+        #[case] expected: JsonVerdict,
+    ) {
+        assert_eq!(classify_json(prefix, complete), expected);
+    }
+
+    #[test]
+    fn releases_oversized_json_prefix() {
+        let prefix = vec![b' '; MAX_HELD_BYTES];
+        assert_eq!(classify_json(&prefix, false), JsonVerdict::Pass);
+    }
+
+    #[rstest]
+    #[case::rewritten("/anthropic/v1/messages", true)]
+    #[case::beta_query("/anthropic/v1/messages?beta=true", true)]
+    #[case::count_tokens("/anthropic/v1/messages/count_tokens?beta=true", false)]
+    #[case::models("/anthropic/v1/models", false)]
+    fn recognises_messages_path(#[case] path: &str, #[case] expected: bool) {
+        assert_eq!(is_messages_path(path), expected);
     }
 }

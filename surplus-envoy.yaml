@@ -52,7 +52,13 @@ static_resources:
                             retry_policy:
                               retry_on: "5xx,connect-failure,retriable-status-codes"
                               retriable_status_codes: [404, 429]
-                              num_retries: 12
+                              # Jittered backoff from 2 s to 30 s: 20 retries average
+                              # about 270 s, long enough to ride out most Surplus
+                              # "no seller" 404 spells (12 averaged about 140 s and
+                              # let them through), while Claude Code's streaming try
+                              # and its non-streaming fallback each still end well
+                              # inside its 10-minute request timeout.
+                              num_retries: 20
                               retry_back_off:
                                 base_interval: 2s
                                 max_interval: 30s

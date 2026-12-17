@@ -10,6 +10,11 @@
 //! stream held for `MAX_HOLD_SECS` without a decision is also released, so
 //! Envoy's stream idle timeout cannot fire while nothing reaches the client.
 //!
+//! A non-streaming `200 application/json` reply to `POST /v1/messages` is
+//! held the same way until its body shows a `"type":"message"` member. A
+//! complete body without one is what Claude Code rejects as "JSON but not a
+//! Message", so it becomes a 503 and is retried too, within the same budget.
+//!
 //! Holding headers while reading the body needs the Wasm filter's
 //! `allow_on_headers_stop_iteration: true`; without it Envoy turns the
 //! header pause into "stop all iteration" and never delivers the body.
@@ -25,8 +30,8 @@ mod filter {
     use proxy_wasm::types::{Action, LogLevel};
 
     use crate::classify::{
-        MAX_HELD_BYTES, MAX_HOLD_SECS, Verdict, classify, first_data_line, is_error_event,
-        within_budget,
+        JsonVerdict, MAX_HELD_BYTES, MAX_HOLD_SECS, Verdict, classify, classify_json,
+        first_data_line, is_error_event, is_messages_path, within_budget,
     };
 
     /// Stop retrying no-sellers failures after this many seconds, so one more
@@ -51,6 +56,11 @@ mod filter {
     struct Guard {
         started_at: Option<u64>,
         holding: bool,
+        /// Whether the held response is a non-streaming JSON reply rather
+        /// than an event stream.
+        holding_json: bool,
+        /// Whether this request is a `POST` to the Messages endpoint.
+        messages_request: bool,
         /// When this attempt's response headers were paused.
         held_since: Option<u64>,
         /// Whether an error after release has been logged; one is enough.
@@ -85,7 +95,45 @@ mod filter {
 
         fn release(&mut self) -> Action {
             self.holding = false;
+            self.holding_json = false;
             Action::Continue
+        }
+
+        /// Make a reply that is not a Message retryable, within the budget.
+        fn retry_not_a_message(&mut self, body: &[u8]) {
+            if within_budget(self.started_at, self.now(), RETRY_BUDGET_SECS) {
+                warn(&format!(
+                    "retrying Surplus JSON reply that is not a Message: {}",
+                    shown(body)
+                ));
+                self.set_http_response_header(":status", Some("503"));
+            } else {
+                warn(&format!(
+                    "passing Surplus JSON reply that is not a Message through: retry budget spent: {}",
+                    shown(body)
+                ));
+            }
+        }
+
+        fn on_json_body(&mut self, body_size: usize, end_of_stream: bool) -> Action {
+            let prefix = self
+                .get_http_response_body(0, body_size.min(MAX_HELD_BYTES))
+                .unwrap_or_default();
+            match classify_json(&prefix, end_of_stream) {
+                JsonVerdict::NeedMore => {
+                    if within_budget(self.held_since, self.now(), MAX_HOLD_SECS) {
+                        Action::Pause
+                    } else {
+                        warn("releasing Surplus JSON reply held too long without a decision");
+                        self.release()
+                    }
+                }
+                JsonVerdict::NotAMessage => {
+                    self.retry_not_a_message(&prefix);
+                    self.release()
+                }
+                JsonVerdict::Pass => self.release(),
+            }
         }
     }
 
@@ -111,18 +159,36 @@ mod filter {
                 .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
                 .and_then(|nanos| u64::try_from(i64::from_le_bytes(nanos)).ok())
                 .map(|nanos| nanos / 1_000_000_000);
+            self.messages_request = self.get_http_request_header(":method").as_deref()
+                == Some("POST")
+                && self
+                    .get_http_request_header(":path")
+                    .is_some_and(|path| is_messages_path(&path));
             Action::Continue
         }
 
         fn on_http_response_headers(&mut self, _: usize, end_of_stream: bool) -> Action {
-            let is_stream = self.get_http_response_header(":status").as_deref() == Some("200")
-                && self
-                    .get_http_response_header("content-type")
+            let is_ok = self.get_http_response_header(":status").as_deref() == Some("200");
+            let content_type = self.get_http_response_header("content-type");
+            let is_stream = is_ok
+                && content_type
+                    .as_deref()
                     .is_some_and(|value| value.starts_with("text/event-stream"));
-            if !is_stream || end_of_stream {
+            let is_json_reply = is_ok
+                && self.messages_request
+                && content_type
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with("application/json"));
+            if is_json_reply && end_of_stream {
+                // An empty body is not a Message either.
+                self.retry_not_a_message(b"");
+                return Action::Continue;
+            }
+            if !(is_stream || is_json_reply) || end_of_stream {
                 return Action::Continue;
             }
             self.holding = true;
+            self.holding_json = is_json_reply;
             self.held_since = Some(self.now());
             Action::Pause
         }
@@ -131,6 +197,9 @@ mod filter {
             if !self.holding {
                 self.log_late_error(body_size);
                 return Action::Continue;
+            }
+            if self.holding_json {
+                return self.on_json_body(body_size, end_of_stream);
             }
             let prefix = self
                 .get_http_response_body(0, body_size.min(MAX_HELD_BYTES))

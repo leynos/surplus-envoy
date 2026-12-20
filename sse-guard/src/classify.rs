@@ -52,6 +52,8 @@ pub enum Verdict {
     /// The first event is an unexplained upstream 422. Present it as
     /// retryable.
     RejectedWithoutReason,
+    /// The seller requires thinking history on an Anthropic request.
+    ThinkingHistory,
     /// The first event is some other error. Release it unchanged, but log it.
     OtherError,
     /// The first event is neither an ordinary start nor a known error.
@@ -94,7 +96,17 @@ pub fn first_data_line(prefix: &[u8]) -> Option<&[u8]> {
 
 /// Classify the first `data:` line of a stream.
 fn classify_first_data(line: &[u8]) -> Verdict {
-    if contains(line, NO_SELLERS) {
+    let body = &line[b"data:".len()..];
+    // Output may itself quote an error, including its type and diagnostic.
+    // A real stream start commits the response before any retry rule runs.
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body)
+        && matches!(value["type"].as_str(), Some("message_start" | "ping"))
+    {
+        return Verdict::Pass;
+    }
+    if crate::thinking::thinking_error(body) {
+        Verdict::ThinkingHistory
+    } else if contains(line, NO_SELLERS) {
         Verdict::NoSellers
     } else if REJECTED_CONTENT.iter().all(|text| contains(line, text)) {
         Verdict::RejectedContent

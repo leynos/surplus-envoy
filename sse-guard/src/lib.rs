@@ -15,11 +15,18 @@
 //! complete body without one is what Claude Code rejects as "JSON but not a
 //! Message", so it becomes a 503 and is retried too, within the same budget.
 //!
+//! An exact thinking-history rejection on a Messages request gets at most
+//! one replay, whether it arrives as HTTP 400 or a held first SSE event.
+//! Released SSE bodies are observed only for redacted diagnostics.
+//!
 //! Holding headers while reading the body needs the Wasm filter's
 //! `allow_on_headers_stop_iteration: true`; without it Envoy turns the
 //! header pause into "stop all iteration" and never delivers the body.
 
 pub mod classify;
+pub mod thinking;
+
+const RETRY_BUDGET_SECS: u64 = 300;
 
 #[cfg(target_arch = "wasm32")]
 mod filter {
@@ -31,13 +38,11 @@ mod filter {
 
     use crate::classify::{
         JsonVerdict, MAX_HELD_BYTES, MAX_HOLD_SECS, Verdict, classify, classify_json,
-        first_data_line, is_error_event, is_messages_path, within_budget,
+        is_error_event, is_messages_path, within_budget,
     };
 
-    /// Stop retrying no-sellers failures after this many seconds, so one more
-    /// attempt of a few minutes still ends inside Claude Code's ten-minute
-    /// request timeout.
-    const RETRY_BUDGET_SECS: u64 = 300;
+    use crate::RETRY_BUDGET_SECS;
+    use crate::thinking::{retry_thinking, thinking_error, valid_id};
 
     // `proxy_wasm::main!` defines `_initialize`, which current Rust already
     // links in from the WASI reactor start-up code, so the two collide.
@@ -52,13 +57,22 @@ mod filter {
     #[unsafe(link_section = ".init_array")]
     static REGISTER: extern "C" fn() = register;
 
+    #[derive(Default, PartialEq, Eq, Clone, Copy)]
+    enum Phase {
+        #[default]
+        Pass,
+        BadRequest,
+        Json,
+        HeldStream,
+        ReleasedStream,
+    }
+
     #[derive(Default)]
     struct Guard {
         started_at: Option<u64>,
-        holding: bool,
-        /// Whether the held response is a non-streaming JSON reply rather
-        /// than an event stream.
-        holding_json: bool,
+        phase: Phase,
+        attempt: Option<String>,
+        request_id: Option<String>,
         /// Whether this request is a `POST` to the Messages endpoint.
         messages_request: bool,
         /// When this attempt's response headers were paused.
@@ -74,44 +88,79 @@ mod filter {
                 .map_or(0, |elapsed| elapsed.as_secs())
         }
 
-        /// Log the first error event that arrives after the stream was
-        /// released. By then the status has gone, so it cannot be retried,
-        /// but the log records the exact shape for a future rule.
-        fn log_late_error(&mut self, body_size: usize) {
-            if self.logged_late_error || body_size == 0 {
-                return;
-            }
-            let chunk = self
-                .get_http_response_body(0, body_size.min(MAX_HELD_BYTES))
-                .unwrap_or_default();
-            if is_error_event(&chunk) {
-                self.logged_late_error = true;
-                warn(&format!(
-                    "Surplus stream failed after release: {}",
-                    shown(&chunk)
-                ));
+        fn thinking(&self) {
+            let phase = match self.phase {
+                Phase::BadRequest => "http_400",
+                Phase::HeldStream => "held_sse",
+                Phase::ReleasedStream => "released_sse",
+                Phase::Json => "http_200",
+                Phase::Pass => return,
+            };
+            let retry = self.phase != Phase::ReleasedStream
+                && retry_thinking(
+                    self.messages_request,
+                    self.attempt.as_deref(),
+                    self.started_at,
+                    self.now(),
+                );
+            let decision = if retry { "retry" } else { "pass" };
+            let id = self.request_id.as_deref().unwrap_or("unknown");
+            warn(&format!(
+                "Surplus thinking_history phase={phase} decision={decision} request_id={id}"
+            ));
+            if retry {
+                self.set_http_response_header(":status", Some("503"));
             }
         }
 
+        fn log_late_error(&mut self, chunk: &[u8]) {
+            if self.logged_late_error || !is_error_event(chunk) {
+                return;
+            }
+            self.logged_late_error = true;
+            if chunk
+                .split(|&b| b == b'\n')
+                .filter_map(|line| line.strip_prefix(b"data:"))
+                .any(thinking_error)
+            {
+                self.thinking();
+            } else {
+                warn("Surplus stream failed after release");
+            }
+        }
+
+        fn on_bad_request(&mut self, size: usize, done: bool) -> Action {
+            if size > MAX_HELD_BYTES || !within_budget(self.held_since, self.now(), MAX_HOLD_SECS) {
+                return self.release();
+            }
+            if !done && size < MAX_HELD_BYTES {
+                return Action::Pause;
+            }
+            if done
+                && self
+                    .get_http_response_body(0, size)
+                    .is_some_and(|body| thinking_error(&body))
+            {
+                self.thinking();
+            }
+            self.release()
+        }
+
         fn release(&mut self) -> Action {
-            self.holding = false;
-            self.holding_json = false;
+            self.phase = match self.phase {
+                Phase::HeldStream => Phase::ReleasedStream,
+                _ => Phase::Pass,
+            };
             Action::Continue
         }
 
         /// Make a reply that is not a Message retryable, within the budget.
-        fn retry_not_a_message(&mut self, body: &[u8]) {
+        fn retry_not_a_message(&mut self) {
             if within_budget(self.started_at, self.now(), RETRY_BUDGET_SECS) {
-                warn(&format!(
-                    "retrying Surplus JSON reply that is not a Message: {}",
-                    shown(body)
-                ));
+                warn("retrying Surplus JSON reply that is not a Message");
                 self.set_http_response_header(":status", Some("503"));
             } else {
-                warn(&format!(
-                    "passing Surplus JSON reply that is not a Message through: retry budget spent: {}",
-                    shown(body)
-                ));
+                warn("passing non-Message JSON through: retry budget spent");
             }
         }
 
@@ -128,19 +177,17 @@ mod filter {
                         self.release()
                     }
                 }
+                JsonVerdict::NotAMessage if thinking_error(&prefix) => {
+                    self.thinking();
+                    self.release()
+                }
                 JsonVerdict::NotAMessage => {
-                    self.retry_not_a_message(&prefix);
+                    self.retry_not_a_message();
                     self.release()
                 }
                 JsonVerdict::Pass => self.release(),
             }
         }
-    }
-
-    /// The first 300 bytes of `bytes`, for a log line.
-    fn shown(bytes: &[u8]) -> String {
-        // One log line per event: newlines would split it in the journal.
-        String::from_utf8_lossy(&bytes[..bytes.len().min(300)]).replace('\n', "\\n")
     }
 
     fn warn(message: &str) {
@@ -159,6 +206,10 @@ mod filter {
                 .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
                 .and_then(|nanos| u64::try_from(i64::from_le_bytes(nanos)).ok())
                 .map(|nanos| nanos / 1_000_000_000);
+            self.attempt = self.get_http_request_header("x-envoy-attempt-count");
+            self.request_id = self
+                .get_http_request_header("x-request-id")
+                .filter(|id| valid_id(id));
             self.messages_request = self.get_http_request_header(":method").as_deref()
                 == Some("POST")
                 && self
@@ -168,7 +219,8 @@ mod filter {
         }
 
         fn on_http_response_headers(&mut self, _: usize, end_of_stream: bool) -> Action {
-            let is_ok = self.get_http_response_header(":status").as_deref() == Some("200");
+            let status = self.get_http_response_header(":status");
+            let is_ok = status.as_deref() == Some("200");
             let content_type = self.get_http_response_header("content-type");
             let is_stream = is_ok
                 && content_type
@@ -181,25 +233,40 @@ mod filter {
                     .is_some_and(|value| value.starts_with("application/json"));
             if is_json_reply && end_of_stream {
                 // An empty body is not a Message either.
-                self.retry_not_a_message(b"");
+                self.retry_not_a_message();
                 return Action::Continue;
             }
-            if !(is_stream || is_json_reply) || end_of_stream {
+            if end_of_stream {
                 return Action::Continue;
             }
-            self.holding = true;
-            self.holding_json = is_json_reply;
+            self.phase = if is_stream {
+                Phase::HeldStream
+            } else if is_json_reply {
+                Phase::Json
+            } else if self.messages_request && status.as_deref() == Some("400") {
+                Phase::BadRequest
+            } else {
+                return Action::Continue;
+            };
             self.held_since = Some(self.now());
             Action::Pause
         }
 
         fn on_http_response_body(&mut self, body_size: usize, end_of_stream: bool) -> Action {
-            if !self.holding {
-                self.log_late_error(body_size);
-                return Action::Continue;
-            }
-            if self.holding_json {
-                return self.on_json_body(body_size, end_of_stream);
+            match self.phase {
+                Phase::Pass => return Action::Continue,
+                Phase::ReleasedStream => {
+                    if !self.logged_late_error && body_size > 0 {
+                        let chunk = self
+                            .get_http_response_body(0, body_size.min(MAX_HELD_BYTES))
+                            .unwrap_or_default();
+                        self.log_late_error(&chunk);
+                    }
+                    return Action::Continue;
+                }
+                Phase::BadRequest => return self.on_bad_request(body_size, end_of_stream),
+                Phase::Json => return self.on_json_body(body_size, end_of_stream),
+                Phase::HeldStream => {}
             }
             let prefix = self
                 .get_http_response_body(0, body_size.min(MAX_HELD_BYTES))
@@ -231,21 +298,31 @@ mod filter {
                     }
                     self.release()
                 }
+                Verdict::ThinkingHistory => {
+                    self.thinking();
+                    self.release()
+                }
                 Verdict::OtherError => {
-                    warn(&format!(
-                        "passing Surplus stream error through: {}",
-                        shown(first_data_line(&prefix).unwrap_or(&prefix))
-                    ));
+                    warn("passing Surplus stream error through");
                     self.release()
                 }
                 Verdict::Unrecognised => {
-                    warn(&format!(
-                        "passing Surplus stream with an unrecognised first event: {}",
-                        shown(first_data_line(&prefix).unwrap_or(&prefix))
-                    ));
+                    warn("passing Surplus stream with an unrecognised first event");
                     self.release()
                 }
-                Verdict::NeedMore | Verdict::Pass => self.release(),
+                Verdict::NeedMore | Verdict::Pass => {
+                    // Several events can share a network read. Once the first
+                    // event commits the stream, later errors are diagnostic only.
+                    let action = self.release();
+                    for line in prefix
+                        .split(|&b| b == b'\n')
+                        .filter(|line| line.starts_with(b"data:"))
+                        .skip(1)
+                    {
+                        self.log_late_error(line);
+                    }
+                    action
+                }
             }
         }
     }

@@ -1,0 +1,43 @@
+# Abstract one downstream request. Collapse all later attempts to "second"
+# and the clock to the two sides of the 300-second deadline.
+action Init:
+    phase = "waiting"
+    attempt = 1
+    in_budget = True
+    result = ""
+
+atomic action Deadline:
+    require phase != "done"
+    in_budget = False
+
+atomic action Release:
+    require phase == "waiting"
+    phase = "streaming"
+
+atomic action Response:
+    require phase != "done"
+    outcome = oneof ["thinking", "invalid", "success"]
+    if outcome == "thinking" and phase == "waiting" and in_budget and attempt == 1:
+        attempt += 1
+    else:
+        phase = "done"
+        result = outcome
+
+atomic action Finish:
+    require phase == "done"
+    pass
+
+transition assertion NoReplayAfterRelease(before, after):
+    return before.phase == "waiting" or before.attempt == after.attempt
+
+transition assertion RespectDeadline(before, after):
+    return before.in_budget or before.attempt == after.attempt
+
+always assertion Bounded:
+    return attempt <= 2
+
+exists assertion CanRecover:
+    return attempt == 2 and result == "success"
+
+exists assertion CanPassPersistentError:
+    return attempt == 2 and result == "thinking"

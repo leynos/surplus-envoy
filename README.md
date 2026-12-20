@@ -28,6 +28,11 @@ and up to 20 retries, about four and a half minutes on average:
 - **List-form message content**: a `400` with `string_type` and
   `Input should be a valid string`, from a backend that accepts a message's
   `content` only as a plain string.
+- **Thinking history rejection**: one retry for the specific
+  `invalid_request_error` saying that `reasoning_content` must be passed
+  back in thinking mode. The same tool conversation can succeed unchanged
+  against a different simulated backend. Live logs cannot establish which
+  seller rejected it or whether a real replay will succeed.
 - **No available sellers**: Surplus answers `200 text/event-stream` straight
   away, sends heartbeats while it looks for a seller, and only then reports
   "No available sellers" as the first event. By then the status line has gone,
@@ -39,7 +44,7 @@ and up to 20 retries, about four and a half minutes on average:
   until its body shows `"type":"message"`, and turns a complete body without
   one, including an empty one, into a `503`.
 
-Every other `400`, such as an over-long prompt, still fails immediately.
+An unrelated `400`, such as an over-long prompt, still fails immediately.
 
 ______________________________________________________________________
 
@@ -93,7 +98,8 @@ claude
 ```
 
 Keep supplying your Surplus credentials as you do now: the proxy forwards
-request headers unchanged and does not log them.
+authentication headers unchanged and does not log them. Envoy sets
+`x-envoy-attempt-count` on each upstream attempt.
 
 ### Read the logs
 
@@ -114,19 +120,31 @@ ______________________________________________________________________
   `connect-failure`, `404` and `429`. The cluster allows up to 256 concurrent
   retries, since Envoy's default of 3 left most outage `404`s unretried.
 - **Lua upstream filter**: runs on every attempt before the router's retry
-  decision. It reads only `400` bodies and rewrites the two backend-specific
+  decision. It reads only `400` bodies and rewrites the older backend-specific
   rejections above to `503`, so the `5xx` policy retries them. It asks for
   `identity` encoding so a compressed body cannot hide the match.
 - **`sse-guard` Wasm filter**: for a `200 text/event-stream` response it holds
   the headers and buffers heartbeats until the first `data:` line. A
-  no-sellers error has its status rewritten to `503`; any other stream is
-  released unchanged and streams as normal. It stops retrying 300 s after the
-  request began, so one more attempt still ends inside Claude Code's
-  ten-minute request timeout. At most 64 KiB is held per stream. For a
-  non-streaming `200 application/json` reply to `POST /v1/messages` it holds
-  the headers until the body shows `"type":"message"`; a complete body
-  without one becomes a `503` within the same budget, and its first 300
-  bytes are logged so new failure shapes can be studied.
+  recognised transient error becomes a `503` before release. At most
+  64 KiB is held by Wasm. On the Messages endpoint the guard also inspects
+  plain `400` responses and non-streaming `200 application/json` replies.
+  A complete non-Message reply normally becomes a `503`.
+
+### Thinking-mode retries
+
+The guard reads the error envelope without changing the request or inventing
+reasoning. Only the first attempt of a Messages POST, within 300 seconds of
+request start, can trigger this retry. A second identical rejection passes
+through, including one wrapped in a JSON `200`. Other retry rules still
+share the route budget. A released stream cannot be replayed. A rejection
+can cost one extra upstream request. Local tests cannot measure billing.
+
+Look for `thinking_history` in the journal. The phase identifies `http_400`,
+`http_200`, `held_sse` or `released_sse`. A `retry` decision makes the
+response eligible for replay. Join its request ID to the downstream access
+record for the actual attempt count and status. A later `pass` for that ID
+indicates another rejection, even if SSE retained status 200. Warnings omit
+body excerpts. A transport status alone cannot prove a turn completed.
 
 ______________________________________________________________________
 
@@ -155,6 +173,29 @@ make all
 `make all` runs `check-fmt`, `lint`, `test`, `build` and `validate`.
 
 ______________________________________________________________________
+
+### Reproduce the thinking-mode failure offline
+
+After `make all`, run `python3 -I tests/thinking.py` with PyYAML, Podman
+and VidaiMock 0.5.0. The test creates a loopback listener and substitutes a
+scripted upstream for Surplus. It checks the same submitted tool history
+on every attempt, final output, redacted warnings and request counts.
+The first synthetic seller can reject the same payload the second accepts.
+Persistent failures, unrelated validation errors and late errors test the
+limits of this workaround. No provider account is used.
+
+Run the abstract retry model with FizzBee 0.5.4 from the repository root.
+Use a scratch copy to keep generated files outside the checkout.
+
+```bash
+scratch=$(mktemp -d)
+cp tests/Thinking.fizz "$scratch/"
+(cd "$scratch" && fizz Thinking.fizz)
+```
+
+The model checks the attempt bound, deadline and release boundary, and
+requires both successful recovery and persistent rejection to be reachable.
+The Envoy tests cover wire framing and filter order separately.
 
 ## Licence
 

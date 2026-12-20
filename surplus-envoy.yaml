@@ -40,6 +40,9 @@ static_resources:
                   virtual_hosts:
                     - name: surplus
                       domains: ["*"]
+                      # Envoy overwrites this on each upstream attempt. The guard
+                      # permits one thinking-mode retry on attempt one only.
+                      include_request_attempt_count: true
                       routes:
                         - match:
                             prefix: "/"
@@ -146,9 +149,7 @@ static_resources:
                         handle:logWarn("retrying Surplus 400 for an unexplained upstream 422")
                         handle:headers():replace(":status", "503")
                       else
-                        handle:logWarn("passing Surplus 400 through: "
-                          .. (handle:headers():get("content-encoding") or "plain")
-                          .. " " .. text:sub(1, 300))
+                        handle:logWarn("passing Surplus 400 through")
                       end
                     end
             # Surplus answers 200 text/event-stream at once and heartbeats

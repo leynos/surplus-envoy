@@ -396,9 +396,9 @@ def _recorded_requests(seller: int) -> list[Record]:
 
 def _assert_upstream_requests(seen: list[Record], body: Record, count: int) -> str:
     """Check attempt order, replay fidelity and correlation."""
-    assert [r["headers"]["x-envoy-attempt-count"] for r in seen] == [
-        str(i + 1) for i in range(count)
-    ], f"expected {count} consecutive upstream attempts, got {len(seen)} requests"
+    actual = [r["headers"]["x-envoy-attempt-count"] for r in seen]
+    expected = [str(i + 1) for i in range(count)]
+    assert actual == expected, f"expected upstream attempts {expected}, got {actual}"
     assert all(r["message"] == body and not r["truncated"] for r in seen), (
         "upstream history changed or capture was truncated"
     )
@@ -416,6 +416,14 @@ def _assert_upstream_requests(seen: list[Record], body: Record, count: int) -> s
     return request_ids.pop()
 
 
+def _assert_count(scenario: str, data: bytes, marker: bytes, expected: int) -> None:
+    """Report marker counts without exposing the response body."""
+    actual = data.count(marker)
+    assert actual == expected, (
+        f"{scenario}: expected {expected} occurrences of {marker!r}, got {actual}"
+    )
+
+
 def _assert_response(
     scenario: str, stream: bool, response: http.client.HTTPResponse, data: bytes
 ) -> None:
@@ -431,14 +439,13 @@ def _assert_response(
         assert response.headers.get_content_type() == "text/event-stream", (
             f"{scenario}: expected an SSE response"
         )
-        assert data.count(b"event: message_stop") == int(scenario == "once"), (
-            f"{scenario}: unexpected terminal event count"
-        )
-    assert data.count(b"msg_test") == int(
+        _assert_count(scenario, data, b"event: message_stop", int(scenario == "once"))
+    messages = int(
         scenario
         in ("ok", "once", "late", "legacy-once", "generic-once", "incomplete-once")
-    ), f"{scenario}: unexpected synthetic message count"
-    assert data.count(b"private-marker") == int(
+    )
+    _assert_count(scenario, data, b"msg_test", messages)
+    rejections = int(
         scenario
         in (
             "always",
@@ -452,7 +459,8 @@ def _assert_response(
             "nested",
             "malformed",
         )
-    ), f"{scenario}: unexpected rejection count"
+    )
+    _assert_count(scenario, data, b"private-marker", rejections)
 
 
 def exercise(proxy: int, seller: int) -> tuple[Outcomes, Decisions]:

@@ -6,24 +6,6 @@
 //! status line has gone, so Envoy cannot retry it. The filter holds the
 //! headers back until the first event arrives and decides with [`classify`].
 
-/// Text that marks a stream which failed before any seller produced output.
-pub const NO_SELLERS: &[u8] = b"No available sellers";
-
-/// Texts that together mark a backend that rejected list-form message
-/// `content`. Other backends accept the same request, so it is worth
-/// retrying. Surplus sends this either as a 400, which the Lua filter
-/// handles, or as the first event of a 200 stream, handled here.
-pub const REJECTED_CONTENT: [&[u8]; 2] = [b"string_type", b"Input should be a valid string"];
-
-/// Texts that together mark a backend that refused the request with an
-/// unexplained 422. Surplus reports it as "upstream rejected the request
-/// (HTTP 422 Unprocessable Entity) without a reason"; the same request
-/// succeeds on another backend, so it is worth retrying. Like the content
-/// rejection, it arrives either as a 400 (the Lua filter) or as the first
-/// event of a 200 stream (here).
-pub const REJECTED_WITHOUT_REASON: [&[u8]; 2] =
-    [b"HTTP 422 Unprocessable Entity", b"without a reason"];
-
 /// Release a held stream once this many bytes have arrived without a
 /// decision. Heartbeats are a few bytes each, so this is only a safety valve
 /// that bounds the memory one held stream can use.
@@ -71,34 +53,6 @@ pub fn first_data_line(prefix: &[u8]) -> Option<&[u8]> {
         .find(|line| line.starts_with(b"data:"))
 }
 
-/// A complete SSE data field. Some older sellers send plain text here.
-struct FirstEvent<'a>(&'a [u8]);
-
-impl FirstEvent<'_> {
-    fn contains(&self, marker: &[u8]) -> bool {
-        self.0.windows(marker.len()).any(|window| window == marker)
-    }
-
-    fn classify_legacy(&self) -> Prefix {
-        if self.contains(NO_SELLERS) {
-            Prefix::Rejection(Verdict::NoSellers)
-        } else if REJECTED_CONTENT.iter().all(|text| self.contains(text)) {
-            Prefix::Rejection(Verdict::RejectedContent)
-        } else if REJECTED_WITHOUT_REASON
-            .iter()
-            .all(|text| self.contains(text))
-        {
-            Prefix::Rejection(Verdict::RejectedWithoutReason)
-        } else if is_error_event(self.0) {
-            Prefix::Rejection(Verdict::OtherError)
-        } else if has_type(self.0, b"message_start") || has_type(self.0, b"ping") {
-            Prefix::Pass
-        } else {
-            Prefix::Rejection(Verdict::Unrecognised)
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyKind {
     Unclassified,
@@ -107,15 +61,15 @@ pub enum BodyKind {
     Other,
 }
 
-/// Only legacy wire formats need the original text for seller diagnostics.
-pub(crate) fn classify_event(kind: crate::anthropic_wire::EventKind, data: &[u8]) -> Prefix {
+/// Return no decision when the adapter must check legacy seller diagnostics.
+pub(crate) fn classify_event(kind: crate::anthropic_wire::EventKind) -> Option<Prefix> {
     use crate::anthropic_wire::EventKind;
-    match kind {
+    Some(match kind {
         EventKind::Start | EventKind::Stop => Prefix::Pass,
         EventKind::Thinking => Prefix::Rejection(Verdict::ThinkingHistory),
         EventKind::Malformed => Prefix::Rejection(Verdict::Unrecognised),
-        EventKind::Error | EventKind::Other => FirstEvent(data).classify_legacy(),
-    }
+        EventKind::Error | EventKind::Other => return None,
+    })
 }
 
 /// What to do with the held start of a non-streaming `200 application/json`
@@ -153,38 +107,6 @@ pub fn classify_json(prefix: &[u8], complete: bool) -> JsonVerdict {
         BodyKind::Message | BodyKind::Unclassified => JsonVerdict::Pass,
         BodyKind::Other | BodyKind::ThinkingHistory => JsonVerdict::NotAMessage,
     }
-}
-
-/// Whether an SSE `data:` line, or any chunk, carries an error event.
-///
-/// Matches the event's `"type":"error"` field rather than the bare word
-/// `error`, which ordinary model output can contain.
-#[must_use]
-pub fn is_error_event(chunk: &[u8]) -> bool {
-    has_type(chunk, b"error")
-}
-
-/// Whether `chunk` contains a JSON `"type"` member whose value is `name`,
-/// allowing whitespace around the colon, as in `"type": "ping"`.
-fn has_type(chunk: &[u8], name: &[u8]) -> bool {
-    const KEY: &[u8] = b"\"type\"";
-    let mut rest = chunk;
-    while let Some(at) = rest.windows(KEY.len()).position(|window| window == KEY) {
-        rest = &rest[at + KEY.len()..];
-        let value = rest.trim_ascii_start();
-        let Some(value) = value.strip_prefix(b":") else {
-            continue;
-        };
-        let value = value.trim_ascii_start();
-        if let Some(value) = value.strip_prefix(b"\"")
-            && value
-                .strip_prefix(name)
-                .is_some_and(|tail| tail.starts_with(b"\""))
-        {
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(test)]
@@ -278,7 +200,7 @@ mod tests {
     #[case::delta(b"data: {\"type\":\"content_block_delta\"}\n", false)]
     #[case::bare_word(b"data: {\"text\":\"error\"}\n", false)]
     fn recognises_error_events(#[case] chunk: &[u8], #[case] expected: bool) {
-        assert_eq!(is_error_event(chunk), expected);
+        assert_eq!(crate::anthropic_wire::is_error_event(chunk), expected);
     }
 
     #[rstest]

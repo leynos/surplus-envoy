@@ -41,8 +41,9 @@ and up to 20 retries, about four and a half minutes on average:
   retries once without streaming. Surplus has answered that request with
   `200 application/json` and a body that is not a Message, which Claude Code
   rejects as "body is JSON but not a Message". The filter holds the reply
-  until its body shows `"type":"message"`, and turns a complete body without
-  one, including an empty one, into a `503`.
+  until it can classify the body. An empty body or a parsed JSON value without
+  top-level `"type":"message"` becomes a `503`. A nonempty body the parser
+  cannot read, including deeply nested tool input, passes through unchanged.
 
 An unrelated `400`, such as an over-long prompt, still fails immediately.
 
@@ -133,8 +134,10 @@ ______________________________________________________________________
 ### Thinking-mode retries
 
 The proxy can retry the exact missing-`reasoning_content` rejection once on the
-first Messages attempt, before a response is released. Other 400s pass through
-unless they match the legacy `extra_forbidden` plus `reasoning` rule. The retry
+first Messages attempt, before a response is released. When Wasm permits
+fallback, Lua can also retry a `400` that rejects `reasoning` as
+`extra_forbidden`, rejects list-form content or reports an unexplained
+upstream `422`. Other `400` responses pass through. The retry
 preserves the submitted request and can incur an additional billable request. See
 the [user guide](docs/users-guide.md), [0.2 migration note](docs/migrations/0.2.md)
 and [developer guide](docs/developers-guide.md) for details.

@@ -2,7 +2,84 @@
 //! an SSE data field. The filter uses thinking_error for buffered bodies.
 //! The prefix classifier and released-stream observer share thinking_envelope.
 
-use crate::classify::{BodyKind, MAX_HELD_BYTES, Prefix};
+use crate::classify::{BodyKind, MAX_HELD_BYTES, Prefix, Verdict};
+
+/// Text that marks a stream which failed before any seller produced output.
+const NO_SELLERS: &[u8] = b"No available sellers";
+
+/// Texts that together mark a backend that rejected list-form message
+/// `content`. Other backends accept the same request, so it is worth
+/// retrying. Surplus sends this either as a 400, which the Lua filter
+/// handles, or as the first event of a 200 stream, handled here.
+const REJECTED_CONTENT: [&[u8]; 2] = [b"string_type", b"Input should be a valid string"];
+
+/// Texts that together mark a backend that refused the request with an
+/// unexplained 422. Surplus reports it as "upstream rejected the request
+/// (HTTP 422 Unprocessable Entity) without a reason"; the same request
+/// succeeds on another backend, so it is worth retrying. Like the content
+/// rejection, it arrives either as a 400 (the Lua filter) or as the first
+/// event of a 200 stream (here).
+const REJECTED_WITHOUT_REASON: [&[u8]; 2] = [b"HTTP 422 Unprocessable Entity", b"without a reason"];
+
+/// A complete SSE data field. Some older sellers send plain text here.
+struct FirstEvent<'a>(&'a [u8]);
+
+impl FirstEvent<'_> {
+    fn contains(&self, marker: &[u8]) -> bool {
+        self.0.windows(marker.len()).any(|window| window == marker)
+    }
+
+    fn classify_legacy(&self) -> Prefix {
+        if self.contains(NO_SELLERS) {
+            Prefix::Rejection(Verdict::NoSellers)
+        } else if REJECTED_CONTENT.iter().all(|text| self.contains(text)) {
+            Prefix::Rejection(Verdict::RejectedContent)
+        } else if REJECTED_WITHOUT_REASON
+            .iter()
+            .all(|text| self.contains(text))
+        {
+            Prefix::Rejection(Verdict::RejectedWithoutReason)
+        } else if is_error_event(self.0) {
+            Prefix::Rejection(Verdict::OtherError)
+        } else if has_type(self.0, b"message_start") || has_type(self.0, b"ping") {
+            Prefix::Pass
+        } else {
+            Prefix::Rejection(Verdict::Unrecognised)
+        }
+    }
+}
+
+/// Whether an SSE `data:` line, or any chunk, carries an error event.
+///
+/// Matches the event's `"type":"error"` field rather than the bare word
+/// `error`, which ordinary model output can contain.
+#[must_use]
+pub(crate) fn is_error_event(chunk: &[u8]) -> bool {
+    has_type(chunk, b"error")
+}
+
+/// Whether `chunk` contains a JSON `"type"` member whose value is `name`,
+/// allowing whitespace around the colon, as in `"type": "ping"`.
+fn has_type(chunk: &[u8], name: &[u8]) -> bool {
+    const KEY: &[u8] = b"\"type\"";
+    let mut rest = chunk;
+    while let Some(at) = rest.windows(KEY.len()).position(|window| window == KEY) {
+        rest = &rest[at + KEY.len()..];
+        let value = rest.trim_ascii_start();
+        let Some(value) = value.strip_prefix(b":") else {
+            continue;
+        };
+        let value = value.trim_ascii_start();
+        if let Some(value) = value.strip_prefix(b"\"")
+            && value
+                .strip_prefix(name)
+                .is_some_and(|tail| tail.starts_with(b"\""))
+        {
+            return true;
+        }
+    }
+    false
+}
 
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub(crate) enum EventKind {
@@ -51,7 +128,8 @@ pub fn classify_prefix(prefix: &[u8]) -> Prefix {
         .take(MAX_HELD_BYTES)
         .find_map(|&b| decoder.accept(b))
     {
-        return crate::classify::classify_event(decode_event(&event), &event.data);
+        return crate::classify::classify_event(decode_event(&event))
+            .unwrap_or_else(|| FirstEvent(&event.data).classify_legacy());
     }
     if prefix.len() >= MAX_HELD_BYTES {
         Prefix::Pass

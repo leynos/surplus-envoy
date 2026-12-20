@@ -2,10 +2,11 @@
 //! The Wasm stream sink correlates a complete, error or incomplete outcome
 //! with a request ID. It logs no response excerpts.
 
-use crate::anthropic_wire::{EventKind, decode_event};
+use crate::anthropic_wire::decode_event;
+use crate::response::EventKind;
 
 #[cfg(test)]
-const MAX_LINE_BYTES: usize = crate::classify::MAX_HELD_BYTES;
+const MAX_LINE_BYTES: usize = crate::buffering::MAX_HELD_BYTES;
 
 /// A redacted conclusion about a released stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

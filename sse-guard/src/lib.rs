@@ -7,7 +7,7 @@
 //! If that line is a no-sellers error and the retry budget allows, the
 //! status becomes 503 so the route's 5xx retry policy tries again; otherwise
 //! the held prefix is released unchanged and the rest streams through. A
-//! stream held for `MAX_HOLD_SECS` without a decision is also released, so
+//! stream held for `INSPECTION_BUDGET_SECS` without a decision is also released, so
 //! Envoy's stream idle timeout cannot fire while nothing reaches the client.
 //!
 //! A non-streaming `200 application/json` reply to `POST /v1/messages` is
@@ -24,11 +24,13 @@
 //! header pause into "stop all iteration" and never delivers the body.
 
 pub mod anthropic_wire;
+pub mod buffering;
 pub mod classify;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod diagnostic;
 #[cfg(test)]
 mod properties;
+pub mod response;
 mod sse;
 pub mod stream_observer;
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -53,11 +55,13 @@ mod filter {
 
     use crate::anthropic_wire::valid_id;
 
-    use crate::classify::{BodyKind, MAX_HELD_BYTES, Prefix, Verdict, body_kind, classify};
+    use crate::anthropic_wire::{body_kind, classify_prefix as classify};
+    use crate::buffering::{Hold, Inspection, MAX_HELD_BYTES};
     use crate::http_translation;
+    use crate::response::BodyKind;
     use crate::stream_observer::{Observation, StreamSink};
     use crate::stream_policy::{
-        Hold, Inspection, Outcome, Reason, decide_body, decide_stream, suppress_fallback,
+        HeaderAction, Outcome, Reason, decide_body, decide_stream, route_headers, suppress_fallback,
     };
     use crate::telemetry::Correlation;
     use crate::thinking::{Decision, Phase, Request};
@@ -232,7 +236,9 @@ mod filter {
             .inspect(now)
                 == Inspection::Wait;
             let verdict = classify(&prefix);
-            match decide_stream(verdict, can_hold, self.request(), now) {
+            let outcome = decide_stream(verdict, can_hold, self.request(), now);
+            let reported = outcome.reported_thinking();
+            match outcome {
                 Outcome::Hold => return Action::Pause,
                 Outcome::Pass(Some(message)) => {
                     self.context.warn(crate::diagnostic::warning(message))
@@ -245,11 +251,7 @@ mod filter {
                     }
                 }
             }
-            self.release_stream(
-                body_size,
-                end_of_stream,
-                verdict == Prefix::Rejection(Verdict::ThinkingHistory),
-            )
+            self.release_stream(body_size, end_of_stream, reported)
         }
     }
 
@@ -278,7 +280,7 @@ mod filter {
         }
 
         fn on_http_response_headers(&mut self, _: usize, end_of_stream: bool) -> Action {
-            let phase = Phase::from_headers(
+            let phase = http_translation::response_phase(
                 self.get_http_response_header(":status").as_deref(),
                 &self
                     .get_http_response_header("content-type")
@@ -286,19 +288,21 @@ mod filter {
                 self.messages_request,
             );
             self.phase = phase;
-            if end_of_stream && phase == Phase::HeldStream {
-                return self.release_stream(0, true, false);
-            }
-            if phase == Phase::Pass || end_of_stream {
-                if let Outcome::Report(reason, decision) =
-                    decide_body(phase, BodyKind::Other, self.request(), self.now())
-                {
-                    self.apply_decision(reason, decision);
+            match route_headers(phase, end_of_stream) {
+                HeaderAction::ReleaseIncomplete => self.release_stream(0, true, false),
+                HeaderAction::InspectEmpty => {
+                    if let Outcome::Report(reason, decision) =
+                        decide_body(phase, BodyKind::Other, self.request(), self.now())
+                    {
+                        self.apply_decision(reason, decision);
+                    }
+                    Action::Continue
                 }
-                return Action::Continue;
+                HeaderAction::Hold => {
+                    self.held_since = Some(self.now());
+                    Action::Pause
+                }
             }
-            self.held_since = Some(self.now());
-            Action::Pause
         }
 
         fn on_http_response_body(&mut self, body_size: usize, end_of_stream: bool) -> Action {

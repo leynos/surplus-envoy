@@ -2,7 +2,8 @@
 //! an SSE data field. The filter uses thinking_error for buffered bodies.
 //! The prefix classifier and released-stream observer share thinking_envelope.
 
-use crate::classify::{BodyKind, MAX_HELD_BYTES, Prefix, Verdict};
+use crate::buffering::MAX_HELD_BYTES;
+use crate::response::{BodyKind, EventKind, Prefix, Verdict, classify_event};
 
 /// Text that marks a stream which failed before any seller produced output.
 const NO_SELLERS: &[u8] = b"No available sellers";
@@ -81,16 +82,6 @@ fn has_type(chunk: &[u8], name: &[u8]) -> bool {
     false
 }
 
-#[derive(PartialEq, Eq, Debug, Clone, Copy)]
-pub(crate) enum EventKind {
-    Start,
-    Stop,
-    Thinking,
-    Error,
-    Malformed,
-    Other,
-}
-
 /// Share one interpretation of the event payload before and after release.
 pub(crate) fn decode_event(event: &crate::sse::Event) -> EventKind {
     if event.oversized {
@@ -128,7 +119,7 @@ pub fn classify_prefix(prefix: &[u8]) -> Prefix {
         .take(MAX_HELD_BYTES)
         .find_map(|&b| decoder.accept(b))
     {
-        return crate::classify::classify_event(decode_event(&event))
+        return classify_event(decode_event(&event))
             .unwrap_or_else(|| FirstEvent(&event.data).classify_legacy());
     }
     if prefix.len() >= MAX_HELD_BYTES {
@@ -193,8 +184,8 @@ pub(crate) fn valid_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     //! Check exact envelope recognition and rejection of malformed JSON.
+    use super::classify_prefix as classify;
     use super::*;
-    use crate::classify::{Verdict, classify};
     use serde_json::json;
 
     #[test]

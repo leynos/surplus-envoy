@@ -93,23 +93,25 @@ modules compute actions and telemetry fields without Envoy host calls.
 
 ## Module boundaries
 
-- `budget` owns `RETRY_BUDGET_SECS` (300), `MAX_HOLD_SECS` (240) and
+- `budget` owns `RETRY_BUDGET_SECS` (300), `INSPECTION_BUDGET_SECS` (240) and
   `within_budget(started_at, now, budget_secs)`, moved from `classify`.
 - `http_translation` owns `is_messages_path` and `messages_post`. They check
   the rewritten endpoint and HTTP method. Its `request` function combines
   that result with the attempt number and start time to build a `Request`.
-  `Phase::from_headers` maps response status and content type to the
+  `response_phase` maps response status and content type to the
   rejection, buffered reply, held stream or pass phase.
 - `sse::Decoder` and `anthropic_wire::decode_event` decode complete SSE events
   into `EventKind` values for held and released stream handling. A buffered
   prefix may be observed again after release.
   `anthropic_wire::classify_prefix` is re-exported as `classify` and owns
   prefix classification. `anthropic_wire::body_kind` handles JSON bodies.
-  Path and time rules live outside it. `Prefix` distinguishes waiting and
+  The `response` module owns the decoded facts. `Prefix` distinguishes waiting and
   passing from a rejection `Verdict`.
-- `stream_policy::Hold` checks inspection limits. `decide_body` accepts a
+- `buffering::Hold` checks inspection limits. `stream_policy::route_headers`
+  releases a header-only stream as incomplete. `decide_body` accepts a
   translated `BodyKind` even for a header-only reply. `decide_stream` accepts
   a classified prefix. Both return typed outcomes without logging.
+  `Outcome::reported_thinking` prevents duplicate diagnostics on release.
   A parse failure yields `BodyKind::Unclassified`. The guard passes it
   through. `stream_policy::suppress_fallback` chooses whether to mark the
   rejection so that Lua cannot retry it.

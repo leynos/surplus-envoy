@@ -2,7 +2,7 @@
 //! Only the Wasm adapter executes the action or records diagnostics.
 
 use crate::budget::{RETRY_BUDGET_SECS, within_budget};
-use crate::classify::{BodyKind, Prefix, Verdict};
+use crate::response::{BodyKind, Prefix, Verdict};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Reason {
@@ -27,6 +27,27 @@ pub enum Outcome {
     Hold,
     Pass(Option<Warning>),
     Report(Reason, Decision),
+}
+
+impl Outcome {
+    pub fn reported_thinking(&self) -> bool {
+        matches!(self, Self::Report(Reason::Thinking, _))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HeaderAction {
+    ReleaseIncomplete,
+    InspectEmpty,
+    Hold,
+}
+
+pub fn route_headers(phase: Phase, finished: bool) -> HeaderAction {
+    match (phase, finished) {
+        (Phase::HeldStream, true) => HeaderAction::ReleaseIncomplete,
+        (Phase::Pass, _) | (_, true) => HeaderAction::InspectEmpty,
+        _ => HeaderAction::Hold,
+    }
 }
 
 fn legacy_decision(started: Option<u64>, now: u64) -> Decision {
@@ -59,36 +80,6 @@ pub fn decide_stream(verdict: Prefix, can_hold: bool, request: Request, now: u64
     Outcome::Report(reason, legacy_decision(request.started, now))
 }
 
-pub struct Hold {
-    pub size: usize,
-    pub done: bool,
-    pub since: Option<u64>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Inspection {
-    Wait,
-    Limit,
-    Read,
-}
-
-impl Hold {
-    pub fn inspect(&self, now: u64) -> Inspection {
-        if self.size > crate::classify::MAX_HELD_BYTES
-            || !within_budget(self.since, now, crate::budget::MAX_HOLD_SECS)
-        {
-            return Inspection::Limit;
-        }
-        if self.done {
-            Inspection::Read
-        } else if self.size == crate::classify::MAX_HELD_BYTES {
-            Inspection::Limit
-        } else {
-            Inspection::Wait
-        }
-    }
-}
-
 /// A partially inspected or matched rejection must bypass legacy rules.
 pub fn suppress_fallback(phase: Phase, kind: BodyKind) -> bool {
     phase == Phase::Rejected && matches!(kind, BodyKind::Unclassified | BodyKind::ThinkingHistory)
@@ -110,6 +101,32 @@ pub fn decide_body(phase: Phase, kind: BodyKind, request: Request, now: u64) -> 
 mod tests {
     //! Check the hold boundary and distinct thinking and legacy budgets.
     use super::*;
+    #[test]
+    fn header_only_stream_releases_as_incomplete() {
+        assert_eq!(
+            route_headers(Phase::HeldStream, true),
+            HeaderAction::ReleaseIncomplete
+        );
+        assert_eq!(route_headers(Phase::HeldStream, false), HeaderAction::Hold);
+        assert_eq!(
+            route_headers(Phase::BufferedReply, true),
+            HeaderAction::InspectEmpty
+        );
+    }
+
+    #[test]
+    fn only_a_thinking_report_suppresses_duplicate_diagnostics() {
+        let request = Request::default();
+        for (verdict, expected) in [
+            (Verdict::ThinkingHistory, true),
+            (Verdict::NoSellers, false),
+            (Verdict::OtherError, false),
+        ] {
+            let outcome = decide_stream(Prefix::Rejection(verdict), false, request, 0);
+            assert_eq!(outcome.reported_thinking(), expected);
+        }
+    }
+
     #[test]
     fn stream_decisions_are_independent_of_host_calls() {
         let request = Request {
@@ -155,23 +172,6 @@ mod body_tests {
             assert!(!suppress_fallback(Phase::BufferedReply, kind));
         }
         assert!(!suppress_fallback(Phase::Rejected, BodyKind::Other));
-    }
-
-    #[test]
-    fn bounded_body_inspection() {
-        let mut hold = Hold {
-            size: 1,
-            done: false,
-            since: Some(10),
-        };
-        assert_eq!(hold.inspect(249), Inspection::Wait);
-        assert_eq!(hold.inspect(250), Inspection::Limit);
-        hold.size = crate::classify::MAX_HELD_BYTES;
-        assert_eq!(hold.inspect(11), Inspection::Limit);
-        hold.done = true;
-        assert_eq!(hold.inspect(11), Inspection::Read);
-        hold.size += 1;
-        assert_eq!(hold.inspect(11), Inspection::Limit);
     }
 
     #[test]

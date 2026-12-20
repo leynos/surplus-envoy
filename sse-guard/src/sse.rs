@@ -2,7 +2,7 @@
 //! A blank line dispatches the joined data fields. EOF drops pending data.
 //! Oversized fields are discarded without retaining an unbounded payload.
 
-use crate::classify::MAX_HELD_BYTES;
+use crate::buffering::MAX_HELD_BYTES;
 
 #[derive(Default)]
 pub struct Decoder {

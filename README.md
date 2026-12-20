@@ -41,9 +41,11 @@ and up to 20 retries, about four and a half minutes on average:
   retries once without streaming. Surplus has answered that request with
   `200 application/json` and a body that is not a Message, which Claude Code
   rejects as "body is JSON but not a Message". The filter holds the reply
-  until it can classify the body. An empty body or a parsed JSON value without
-  top-level `"type":"message"` becomes a `503`. A nonempty body the parser
-  cannot read, including deeply nested tool input, passes through unchanged.
+  within the inspection limits. An empty body or a parsed JSON value without
+  top-level `"type":"message"` can become a `503` when the retry policy and
+  time budget permit it. A thinking-history rejection on a second attempt
+  passes through. So does a nonempty body the parser cannot read, including
+  deeply nested tool input.
 
 An unrelated `400`, such as an over-long prompt, still fails immediately.
 
@@ -129,7 +131,7 @@ ______________________________________________________________________
   recognized transient error becomes a `503` before release. At most
   64 KiB is held by Wasm. On the Messages endpoint the guard also inspects
   plain `400` responses and non-streaming `200 application/json` replies.
-  A complete non-Message reply normally becomes a `503`.
+  Eligible non-Message replies can become a `503` within the retry budget.
 
 ### Thinking-mode retries
 

@@ -10,17 +10,15 @@ pub fn is_messages_path(path: &str) -> bool {
         .is_some_and(|path| path.ends_with("/v1/messages"))
 }
 
-impl Phase {
-    /// Select the response parser before any body bytes are released.
-    pub fn from_headers(status: Option<&str>, content_type: &str, messages: bool) -> Self {
-        match status {
-            Some("400") if messages => Self::Rejected,
-            Some("200") if content_type.starts_with("text/event-stream") => Self::HeldStream,
-            Some("200") if messages && content_type.starts_with("application/json") => {
-                Self::BufferedReply
-            }
-            _ => Self::Pass,
+/// Select the response parser before any body bytes are released.
+pub fn response_phase(status: Option<&str>, content_type: &str, messages: bool) -> Phase {
+    match status {
+        Some("400") if messages => Phase::Rejected,
+        Some("200") if content_type.starts_with("text/event-stream") => Phase::HeldStream,
+        Some("200") if messages && content_type.starts_with("application/json") => {
+            Phase::BufferedReply
         }
+        _ => Phase::Pass,
     }
 }
 
@@ -52,17 +50,17 @@ mod tests {
     }
     #[test]
     fn response_headers_select_a_candidate() {
-        assert_eq!(Phase::from_headers(Some("400"), "", true), Phase::Rejected);
-        assert_eq!(Phase::from_headers(Some("400"), "", false), Phase::Pass);
+        assert_eq!(response_phase(Some("400"), "", true), Phase::Rejected);
+        assert_eq!(response_phase(Some("400"), "", false), Phase::Pass);
         assert_eq!(
-            Phase::from_headers(Some("200"), "application/json", true),
+            response_phase(Some("200"), "application/json", true),
             Phase::BufferedReply
         );
         assert_eq!(
-            Phase::from_headers(Some("200"), "text/event-stream", true),
+            response_phase(Some("200"), "text/event-stream", true),
             Phase::HeldStream
         );
-        assert_eq!(Phase::from_headers(None, "", true), Phase::Pass);
+        assert_eq!(response_phase(None, "", true), Phase::Pass);
     }
     #[rstest]
     #[case::rewritten("/anthropic/v1/messages", true)]

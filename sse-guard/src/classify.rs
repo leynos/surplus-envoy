@@ -1,4 +1,4 @@
-//! Decide what to do with the start of a Surplus server-sent event stream.
+//! Compatibility entry points for classifying buffered responses and streams.
 //!
 //! Surplus answers `200 text/event-stream` at once, then sends `: heartbeat`
 //! comments while it looks for a seller. When none is available, the first
@@ -6,42 +6,9 @@
 //! status line has gone, so Envoy cannot retry it. The filter holds the
 //! headers back until the first event arrives and decides with [`classify`].
 
-/// Release a held stream once this many bytes have arrived without a
-/// decision. Heartbeats are a few bytes each, so this is only a safety valve
-/// that bounds the memory one held stream can use.
-pub const MAX_HELD_BYTES: usize = 64 * 1024;
-
-/// What to do with a held stream after reading its buffered prefix.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Prefix {
-    /// Only comments, blank lines or non-data fields so far; keep holding.
-    NeedMore,
-    /// The first event is an ordinary start (`message_start` or `ping`), or
-    /// the prefix grew too large to keep holding. Release it unchanged.
-    Pass,
-    Rejection(Verdict),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Verdict {
-    /// The first event is a no-sellers error. Present it as retryable.
-    NoSellers,
-    /// The first event rejects list-form message content. Present it as
-    /// retryable.
-    RejectedContent,
-    /// The first event is an unexplained upstream 422. Present it as
-    /// retryable.
-    RejectedWithoutReason,
-    /// The seller requires thinking history on an Anthropic request.
-    ThinkingHistory,
-    /// The first event is some other error. Release it unchanged, but log it.
-    OtherError,
-    /// The first event is neither an ordinary start nor a known error.
-    /// Release it unchanged, but log it so its shape can be studied.
-    Unrecognised,
-}
-
 pub use crate::anthropic_wire::{body_kind, classify_prefix as classify};
+pub use crate::buffering::MAX_HELD_BYTES;
+pub use crate::response::{BodyKind, Prefix, Verdict};
 
 /// The first complete `data:` line in `prefix`, if one has arrived.
 #[must_use]
@@ -51,25 +18,6 @@ pub fn first_data_line(prefix: &[u8]) -> Option<&[u8]> {
     complete
         .split(|&b| b == b'\n')
         .find(|line| line.starts_with(b"data:"))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BodyKind {
-    Unclassified,
-    ThinkingHistory,
-    Message,
-    Other,
-}
-
-/// Return no decision when the adapter must check legacy seller diagnostics.
-pub(crate) fn classify_event(kind: crate::anthropic_wire::EventKind) -> Option<Prefix> {
-    use crate::anthropic_wire::EventKind;
-    Some(match kind {
-        EventKind::Start | EventKind::Stop => Prefix::Pass,
-        EventKind::Thinking => Prefix::Rejection(Verdict::ThinkingHistory),
-        EventKind::Malformed => Prefix::Rejection(Verdict::Unrecognised),
-        EventKind::Error | EventKind::Other => return None,
-    })
 }
 
 /// What to do with the held start of a non-streaming `200 application/json`

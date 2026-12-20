@@ -127,10 +127,11 @@ static_resources:
                     -- `message`, so its quotes arrive escaped (\"reasoning\");
                     -- match the bare words.
                     function envoy_on_response(handle)
+                      local checked = "x-surplus-thinking-checked"
                       -- Wasm has already applied the one-replay limit. Strip
                       -- the internal marker even when it rewrote 400 to 503.
-                      if handle:headers():get("x-surplus-thinking-checked") then
-                        handle:headers():remove("x-surplus-thinking-checked")
+                      if handle:headers():get(checked) then
+                        handle:headers():remove(checked)
                         return
                       end
                       if handle:headers():get(":status") ~= "400" then

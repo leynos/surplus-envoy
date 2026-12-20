@@ -1,8 +1,10 @@
 //! Bounded observation of a response stream after Envoy has released it.
+//! The Wasm stream sink correlates a complete, error or incomplete outcome
+//! with a request ID. It logs no response excerpts.
 
 use serde_json::Value;
 
-const MAX_LINE_BYTES: usize = 8 * 1024;
+const MAX_LINE_BYTES: usize = crate::classify::MAX_HELD_BYTES;
 
 /// A redacted conclusion about a released stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +39,8 @@ pub struct StreamObserver {
     line: Vec<u8>,
     overlong_line: bool,
     error_event: bool,
+    pending_stop: bool,
+    data_seen: bool,
     finished: bool,
 }
 
@@ -97,6 +101,7 @@ impl StreamObserver {
     fn finish_line(&mut self) -> Option<Observation> {
         if self.overlong_line {
             self.overlong_line = false;
+            self.pending_stop = false;
             self.line.clear();
             return None;
         }
@@ -108,26 +113,38 @@ impl StreamObserver {
     fn process_line(&mut self) -> Option<Observation> {
         let line = self.line.strip_suffix(b"\r").unwrap_or(&self.line);
         if line.is_empty() {
+            self.data_seen = false;
+            if self.error_event {
+                return Some(self.complete(StreamOutcome::Error, false));
+            }
             return self
-                .error_event
-                .then(|| self.complete(StreamOutcome::Error, false));
+                .pending_stop
+                .then(|| self.complete(StreamOutcome::Complete, false));
         }
         if let Some(value) = line.strip_prefix(b"event:") {
-            if value.trim_ascii() == b"error" {
-                self.error_event = true;
-            }
+            self.error_event = value.trim_ascii() == b"error";
             return None;
         }
         let data = line.strip_prefix(b"data:")?;
+        // A second data field changes the event payload. It cannot confirm
+        // a terminal object parsed from the first line alone.
+        if self.data_seen {
+            self.pending_stop = false;
+            return None;
+        }
+        self.data_seen = true;
         let data = data.strip_prefix(b" ").unwrap_or(data);
         let Ok(value) = serde_json::from_slice::<Value>(data) else {
             return None;
         };
         match value["type"].as_str() {
-            Some("message_stop") => Some(self.complete(StreamOutcome::Complete, false)),
+            Some("message_stop") => {
+                self.pending_stop = true;
+                None
+            }
             Some("error") => Some(self.complete(
                 StreamOutcome::Error,
-                crate::thinking::thinking_envelope(&value),
+                crate::anthropic_wire::thinking_envelope(&value),
             )),
             _ => None,
         }
@@ -165,11 +182,30 @@ mod tests {
     }
 
     #[test]
+    fn truncated_stop_needs_a_blank_delimiter() {
+        for suffix in ["", "\n", "\r\n", "\ndata: garbage\n\n"] {
+            let mut observer = StreamObserver::default();
+            let event = format!("data: {{\"type\":\"message_stop\"}}{suffix}");
+            assert!(observer.push(event.as_bytes()).is_none());
+            assert_eq!(
+                observer.finish().unwrap().outcome,
+                StreamOutcome::Incomplete
+            );
+        }
+    }
+
+    #[test]
     fn split_error_event_keeps_thinking_classification() {
         let stream = b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"The `reasoning_content` in the thinking mode must be passed back to the API.\"}}\n\n";
         let mut observer = StreamObserver::default();
         let mut actual = None;
-        for byte in stream.chunks(3) {
+        let padded = [
+            b"data: ".as_slice(),
+            &vec![b' '; 16384],
+            &stream[b"event: error\ndata: ".len()..],
+        ]
+        .concat();
+        for byte in padded.chunks(3) {
             actual = observer.push(byte).or(actual);
         }
         assert_eq!(
@@ -202,7 +238,7 @@ mod tests {
         assert_eq!(observer.push(&overlong), None);
         assert!(observer.retained_bytes() <= MAX_LINE_BYTES);
         assert_eq!(
-            observer.push(b"\ndata: {\"type\":\"message_stop\"}\n"),
+            observer.push(b"\n\ndata: {\"type\":\"message_stop\"}\n\n"),
             Some(Observation {
                 outcome: StreamOutcome::Complete,
                 thinking_history: false,

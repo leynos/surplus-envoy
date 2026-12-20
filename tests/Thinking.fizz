@@ -21,20 +21,21 @@ atomic action Receive:
     if released:
         response = oneof ["late_error", "success"]
     else:
-        response = oneof ["http", "overlap", "held_sse", "wrapped", "invalid", "success"]
+        response = oneof ["http", "overlap", "uninspected_overlap", "held_sse", "wrapped", "invalid", "success"]
     phase = "wasm"
 
 atomic action Wasm:
     require phase == "wasm"
     clock = oneof ["before", "eligible", "late", "missing"]
-    thinking = response not in ["invalid", "success"]
-    marked = response in ["http", "overlap"]
+    thinking = response not in ["invalid", "success", "uninspected_overlap"]
+    # Inspection may hit the size or time limit. Even then Wasm blocks Lua.
+    marked = response in ["http", "overlap", "uninspected_overlap"]
     retry = thinking and not released and attempt == 1 and clock == "eligible"
     phase = "lua"
 
 atomic action Lua:
     require phase == "lua"
-    if not marked and response == "overlap":
+    if not marked and response in ["overlap", "uninspected_overlap"]:
         retry = True
     if retry:
         phase = "backoff"
@@ -78,3 +79,6 @@ exists assertion CanPassPersistentError:
 
 exists assertion CanStartAfterDeadline:
     return attempt == 2 and expired_in_backoff
+
+exists assertion CanPassUninspected:
+    return attempt == 1 and phase == "done" and response == "uninspected_overlap"

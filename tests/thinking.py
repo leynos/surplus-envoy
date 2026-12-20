@@ -39,6 +39,7 @@ OVERLAP["error"]["detail"] = [
     {"type": "extra_forbidden", "loc": ["body", "reasoning_content"]}
 ]
 OVERLAP_ERROR = json.dumps(OVERLAP)
+LARGE_ERROR = json.dumps({**OVERLAP, "padding": "x" * 70000})
 ACCEPT_BODY = json.dumps(
     {
         "id": "msg_test",
@@ -97,6 +98,7 @@ SCENARIOS = (
         "error",
         (("held_sse", "retry"), ("held_sse", "pass")),
     ),
+    Scenario("large", False, 400, 1),
     Scenario("invalid", False, 400, 1),
     Scenario(
         "wrapped",
@@ -137,6 +139,7 @@ EXPECTED_BODIES = {
     "invalid": ERROR.replace("thinking mode", "wrong mode"),
     "wrapped": ERROR,
     "overlap": OVERLAP_ERROR,
+    "large": LARGE_ERROR,
 }
 
 
@@ -152,6 +155,8 @@ def fixtures(folder):
     (cases / "wrapped.body").write_text(ERROR)
     (cases / "legacy-once.body").write_text('{"error":"extra_forbidden: reasoning"}')
     (cases / "legacy-once.status").write_text("400")
+    (cases / "large.body").write_text(LARGE_ERROR)
+    (cases / "large.status").write_text("400")
     (cases / "overlap.body").write_text(OVERLAP_ERROR)
     (cases / "overlap.status").write_text("400")
     (cases / "invalid.body").write_text(ERROR.replace("thinking mode", "wrong mode"))
@@ -206,6 +211,13 @@ def config(folder, listener, scripted, fixed_sellers):
         "max_interval": "0.020s",
     }
     cluster = resources["clusters"][0]
+    # Envoy runs upstream response filters in reverse order. Wasm must
+    # decide before Lua considers legacy matches.
+    options = next(iter(cluster["typed_extension_protocol_options"].values()))
+    names = [f["name"] for f in options["http_filters"]]
+    assert names.index("envoy.filters.http.lua") < names.index(
+        "envoy.filters.http.wasm"
+    )
     del cluster["transport_socket"]
     cluster["type"] = "STATIC"
     cluster["load_assignment"]["endpoints"][0]["lb_endpoints"] = [endpoint(scripted)]
@@ -233,11 +245,16 @@ def config(folder, listener, scripted, fixed_sellers):
     route["route"]["retry_policy"]["host_selection_retry_max_attempts"] = 2
     host["routes"].insert(0, route)
     resources["clusters"].append(fixed_cluster)
-    (folder / "envoy.yaml").write_text(json.dumps({"static_resources": resources}))
+    admin = port()
+    address = {"socket_address": {"address": "127.0.0.1", "port_value": admin}}
+    (folder / "envoy.yaml").write_text(
+        json.dumps({"static_resources": resources, "admin": {"address": address}})
+    )
     shutil.copyfile(
         ROOT / "sse-guard/target/wasm32-wasip1/release/sse_guard.wasm",
         folder / "sse_guard.wasm",
     )
+    return admin
 
 
 def conversation(stream):
@@ -345,7 +362,7 @@ def assert_response(scenario, stream, response, data):
         in ("ok", "once", "late", "legacy-once", "generic-once", "incomplete-once")
     )
     assert data.count(b"private-marker") == int(
-        scenario in ("always", "invalid", "late", "wrapped", "overlap")
+        scenario in ("always", "invalid", "late", "wrapped", "overlap", "large")
     )
 
 
@@ -498,6 +515,25 @@ def assert_diagnostics(container, outcomes, decisions):
     assert len({request_id for _, request_id in logged_outcomes}) == len(outcomes)
 
 
+def check_counters(admin, decisions, outcomes):
+    client = http.client.HTTPConnection("127.0.0.1", admin, timeout=5)
+    try:
+        client.request("GET", "/stats?format=json&filter=surplus")
+        stats = json.loads(client.getresponse().read())["stats"]
+    finally:
+        client.close()
+    expected = Counter(
+        f"surplus.thinking_history.{phase}.{decision}"
+        for phase, decision, _ in decisions
+    )
+    expected.update(f"surplus.stream_outcome.{result}" for result, _ in outcomes)
+    for name, value in expected.items():
+        observed = [
+            entry["value"] for entry in stats if entry.get("name", "").endswith(name)
+        ]
+        assert observed == [value], (name, value, observed)
+
+
 def stop_services(container, mocks):
     try:
         if container:
@@ -523,7 +559,7 @@ def main(folder):
     fixtures(script_folder)
     fixed_profile(accept_folder, 200, ACCEPT_BODY)
     fixed_profile(reject_folder, 400, ERROR)
-    config(script_folder, proxy, scripted, (rejecting, accepting))
+    admin = config(script_folder, proxy, scripted, (rejecting, accepting))
     for path in (script_folder / "envoy.yaml", script_folder / "sse_guard.wasm"):
         path.chmod(0o644)
     mocks = [
@@ -540,6 +576,7 @@ def main(folder):
         fixed_id = independent_seller_check(proxy, accepting, rejecting)
         decisions.append(("http_400", "retry", fixed_id))
         assert_diagnostics(container, outcomes, decisions)
+        check_counters(admin, decisions, outcomes)
     finally:
         stop_services(container, mocks)
 

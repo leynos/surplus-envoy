@@ -67,6 +67,7 @@ pub enum Verdict {
 /// chunks waits for the rest of the line instead of being misread.
 #[must_use]
 pub fn classify(prefix: &[u8]) -> Verdict {
+    let prefix = &prefix[..prefix.len().min(MAX_HELD_BYTES)];
     if let Some(line) = first_data_line(prefix) {
         return FirstEvent(&line[b"data:".len()..]).classify();
     }
@@ -97,7 +98,7 @@ impl FirstEvent<'_> {
         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(self.0) {
             match value["type"].as_str() {
                 Some("message_start" | "ping") => return Verdict::Pass,
-                Some("error") if crate::thinking::thinking_envelope(&value) => {
+                Some("error") if crate::anthropic_wire::thinking_envelope(&value) => {
                     return Verdict::ThinkingHistory;
                 }
                 _ => {}

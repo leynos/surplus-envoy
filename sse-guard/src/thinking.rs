@@ -29,7 +29,7 @@ pub enum Decision {
 
 /// Fail closed on missing request facts or a clock before the request.
 #[must_use]
-pub fn retry_thinking(phase: Phase, request: Request, now: u64) -> Decision {
+pub fn retry_first_attempt(phase: Phase, request: Request, now: u64) -> Decision {
     if matches!(phase, Phase::Pass | Phase::ReleasedStream) {
         return Decision::Pass;
     }
@@ -57,9 +57,9 @@ mod tests {
     #[test]
     fn only_held_rejections_can_retry() {
         for phase in [Phase::Rejected, Phase::BufferedReply, Phase::HeldStream] {
-            assert_eq!(retry_thinking(phase, FIRST, 309), Decision::Retry);
+            assert_eq!(retry_first_attempt(phase, FIRST, 309), Decision::Retry);
             for now in [9, 310] {
-                assert_eq!(retry_thinking(phase, FIRST, now), Decision::Pass);
+                assert_eq!(retry_first_attempt(phase, FIRST, now), Decision::Pass);
             }
             for request in [
                 Request {
@@ -71,11 +71,11 @@ mod tests {
                     ..FIRST
                 },
             ] {
-                assert_eq!(retry_thinking(phase, request, 10), Decision::Pass);
+                assert_eq!(retry_first_attempt(phase, request, 10), Decision::Pass);
             }
         }
         for phase in [Phase::Pass, Phase::ReleasedStream] {
-            assert_eq!(retry_thinking(phase, FIRST, 10), Decision::Pass);
+            assert_eq!(retry_first_attempt(phase, FIRST, 10), Decision::Pass);
         }
     }
 }

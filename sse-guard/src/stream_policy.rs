@@ -2,17 +2,34 @@
 //! Only the Wasm adapter executes the action or records diagnostics.
 
 use crate::budget::{RETRY_BUDGET_SECS, within_budget};
-use crate::classify::Verdict;
-use crate::thinking::{Decision, Phase, Request, retry_thinking};
+use crate::classify::{BodyKind, Prefix, Verdict};
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Reason {
+    Thinking,
+    NonMessage,
+    NoSellers,
+    RejectedContent,
+    Unexplained,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Warning {
+    Undecided,
+    OtherError,
+    Unrecognised,
+}
+
+use crate::thinking::{Decision, Phase, Request, retry_first_attempt};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     Hold,
-    Pass(Option<&'static str>),
-    Report(&'static str, Decision),
+    Pass(Option<Warning>),
+    Report(Reason, Decision),
 }
 
-pub fn legacy_decision(started: Option<u64>, now: u64) -> Decision {
+fn legacy_decision(started: Option<u64>, now: u64) -> Decision {
     if within_budget(started, now, RETRY_BUDGET_SECS) {
         Decision::Retry
     } else {
@@ -20,22 +37,24 @@ pub fn legacy_decision(started: Option<u64>, now: u64) -> Decision {
     }
 }
 
-pub fn decide_stream(verdict: Verdict, can_hold: bool, request: Request, now: u64) -> Outcome {
+pub fn decide_stream(verdict: Prefix, can_hold: bool, request: Request, now: u64) -> Outcome {
     let reason = match verdict {
-        Verdict::NeedMore if can_hold => return Outcome::Hold,
-        Verdict::NeedMore => return Outcome::Pass(Some("releasing undecided stream")),
-        Verdict::Pass => return Outcome::Pass(None),
-        Verdict::OtherError => return Outcome::Pass(Some("passing stream error through")),
-        Verdict::Unrecognised => return Outcome::Pass(Some("passing unrecognised event through")),
-        Verdict::ThinkingHistory => {
+        Prefix::NeedMore if can_hold => return Outcome::Hold,
+        Prefix::NeedMore => return Outcome::Pass(Some(Warning::Undecided)),
+        Prefix::Pass => return Outcome::Pass(None),
+        Prefix::Rejection(Verdict::OtherError) => return Outcome::Pass(Some(Warning::OtherError)),
+        Prefix::Rejection(Verdict::Unrecognised) => {
+            return Outcome::Pass(Some(Warning::Unrecognised));
+        }
+        Prefix::Rejection(Verdict::ThinkingHistory) => {
             return Outcome::Report(
-                "thinking_history",
-                retry_thinking(Phase::HeldStream, request, now),
+                Reason::Thinking,
+                retry_first_attempt(Phase::HeldStream, request, now),
             );
         }
-        Verdict::NoSellers => "no_sellers",
-        Verdict::RejectedContent => "rejected_content",
-        Verdict::RejectedWithoutReason => "unexplained_422",
+        Prefix::Rejection(Verdict::NoSellers) => Reason::NoSellers,
+        Prefix::Rejection(Verdict::RejectedContent) => Reason::RejectedContent,
+        Prefix::Rejection(Verdict::RejectedWithoutReason) => Reason::Unexplained,
     };
     Outcome::Report(reason, legacy_decision(request.started, now))
 }
@@ -70,16 +89,16 @@ impl Hold {
     }
 }
 
-pub fn decide_body(phase: Phase, body: &[u8], request: Request, now: u64) -> Outcome {
-    if crate::anthropic_wire::thinking_error(body) {
-        return Outcome::Report("thinking_history", retry_thinking(phase, request, now));
+pub fn decide_body(phase: Phase, kind: BodyKind, request: Request, now: u64) -> Outcome {
+    match kind {
+        BodyKind::ThinkingHistory => {
+            Outcome::Report(Reason::Thinking, retry_first_attempt(phase, request, now))
+        }
+        BodyKind::Other if phase == Phase::BufferedReply => {
+            Outcome::Report(Reason::NonMessage, legacy_decision(request.started, now))
+        }
+        _ => Outcome::Pass(None),
     }
-    if phase == Phase::BufferedReply
-        && crate::classify::classify_json(body, true) == crate::classify::JsonVerdict::NotAMessage
-    {
-        return Outcome::Report("non_message", legacy_decision(request.started, now));
-    }
-    Outcome::Pass(None)
 }
 
 #[cfg(test)]
@@ -93,24 +112,29 @@ mod tests {
             started: Some(10),
         };
         assert_eq!(
-            decide_stream(Verdict::NeedMore, true, request, 15),
+            decide_stream(Prefix::NeedMore, true, request, 15),
             Outcome::Hold
         );
         assert!(matches!(
-            decide_stream(Verdict::NeedMore, false, request, 15),
+            decide_stream(Prefix::NeedMore, false, request, 15),
             Outcome::Pass(_)
         ));
         assert_eq!(
-            decide_stream(Verdict::ThinkingHistory, true, request, 15),
-            Outcome::Report("thinking_history", Decision::Pass)
+            decide_stream(
+                Prefix::Rejection(Verdict::ThinkingHistory),
+                true,
+                request,
+                15
+            ),
+            Outcome::Report(Reason::Thinking, Decision::Pass)
         );
         assert_eq!(
-            decide_stream(Verdict::NoSellers, true, request, 15),
-            Outcome::Report("no_sellers", Decision::Retry)
+            decide_stream(Prefix::Rejection(Verdict::NoSellers), true, request, 15),
+            Outcome::Report(Reason::NoSellers, Decision::Retry)
         );
         assert_eq!(
-            decide_stream(Verdict::NoSellers, true, request, 310),
-            Outcome::Report("no_sellers", Decision::Pass)
+            decide_stream(Prefix::Rejection(Verdict::NoSellers), true, request, 310),
+            Outcome::Report(Reason::NoSellers, Decision::Pass)
         );
     }
 }
@@ -138,7 +162,6 @@ mod body_tests {
 
     #[test]
     fn buffered_decisions_respect_the_deadline() {
-        let error=br#"{"type":"error","error":{"type":"invalid_request_error","message":"The `reasoning_content` in the thinking mode must be passed back to the API."}}"#;
         let request = Request {
             first_message: true,
             started: Some(1),
@@ -146,13 +169,13 @@ mod body_tests {
         for phase in [Phase::Rejected, Phase::BufferedReply] {
             for (now, decision) in [(300, Decision::Retry), (301, Decision::Pass)] {
                 assert_eq!(
-                    decide_body(phase, error, request, now),
-                    Outcome::Report("thinking_history", decision)
+                    decide_body(phase, BodyKind::ThinkingHistory, request, now),
+                    Outcome::Report(Reason::Thinking, decision)
                 );
             }
         }
         assert_eq!(
-            decide_body(Phase::Rejected, b"{}", request, 1),
+            decide_body(Phase::Rejected, BodyKind::Other, request, 1),
             Outcome::Pass(None)
         );
     }

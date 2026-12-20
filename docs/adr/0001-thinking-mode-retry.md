@@ -29,3 +29,13 @@ a charge. Clock adjustments affect the observed budget. Backoff may begin an
 eligible retry after the decision window. Released-stream logs report the
 observed terminal protocol outcome but cannot establish client delivery or
 provider billing.
+
+## Adapter responsibilities
+
+The Wasm guard owns the Envoy callback context. Keep reads of the current
+response buffer and changes to the held status in that context. Moving these
+operations into policy would give the policy access to a response after
+release. The guard reads released bytes in bounded slices and forwards them
+to the sink. The sink returns observations without access to the host.
+Only the guard applies a retry decision, and only before release. Budget
+checks, header translation and decisions remain independently testable.

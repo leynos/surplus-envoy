@@ -52,7 +52,12 @@ impl Correlation {
         self.log(LogLevel::Warn, message);
     }
 
-    pub fn record_decision(&self, reason: &'static str, phase: Phase, decision: Decision) {
+    pub fn record_decision(
+        &self,
+        reason: crate::stream_policy::Reason,
+        phase: Phase,
+        decision: Decision,
+    ) {
         if let Some((metric, message)) = crate::diagnostic::fields(reason, phase, decision) {
             count(metric);
             self.warn(&message);

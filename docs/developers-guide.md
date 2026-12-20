@@ -9,7 +9,7 @@ cannot be replayed. The design record is [ADR 0001](adr/0001-thinking-mode-retry
 
 `anthropic_wire::thinking_error` recognizes complete JSON error
 envelopes. The SSE decoder joins data fields at a blank delimiter before
-classification. `thinking::retry_thinking` is the pure eligibility policy and
+classification. `thinking::retry_first_attempt` is the pure eligibility policy and
 returns a `Decision`. `stream_observer` recognizes complete, error and
 incomplete outcomes after SSE release. `stream_observer::StreamSink` owns the
 observer and returns a report. The guard records redacted outcomes. The Wasm adapter
@@ -44,3 +44,23 @@ The `proptest` development dependency drives `sse-guard/src/properties.rs`.
 It checks identifier syntax, exact error envelopes, stable prefix decisions
 and chunk-independent observation. The `stream_policy` and `diagnostic`
 modules compute actions and telemetry fields without Envoy host calls.
+
+## Module boundaries
+
+- `budget` owns `RETRY_BUDGET_SECS` (300), `MAX_HOLD_SECS` (240) and
+  `within_budget(started_at, now, budget_secs)`, moved from `classify`.
+- `http_translation` owns `is_messages_path` and `messages_post`. They check
+  the rewritten endpoint and HTTP method. Its `request` function combines
+  that result with the attempt number and start time to build a `Request`.
+  `Phase::from_headers` maps response status and content type to the
+  rejection, buffered reply, held stream or pass phase.
+- `sse::Decoder` produces an `Event` at each complete data delimiter for
+  both held and released streams. `classify` owns `classify`, `classify_json`,
+  `body_kind` and `is_error_event`. Path and time rules live outside it.
+  `Prefix` distinguishes waiting and passing from a rejection `Verdict`.
+- `stream_policy::Hold` checks inspection limits. `decide_body` accepts a
+  translated `BodyKind` even for a header-only reply. `decide_stream` accepts
+  a classified prefix. Both return typed outcomes without logging.
+- `telemetry::Correlation` records decisions and outcomes with attempt and
+  request identifiers. The released-stream sink can only return observations.
+  It cannot rewrite a response.

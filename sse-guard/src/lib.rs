@@ -52,13 +52,11 @@ mod filter {
     use proxy_wasm::types::{Action, LogLevel};
 
     use crate::anthropic_wire::valid_id;
-    use crate::budget::{MAX_HOLD_SECS, within_budget};
-    use crate::classify::{MAX_HELD_BYTES, Verdict, classify};
+
+    use crate::classify::{BodyKind, MAX_HELD_BYTES, Prefix, Verdict, body_kind, classify};
     use crate::http_translation;
     use crate::stream_observer::{Observation, StreamSink};
-    use crate::stream_policy::{
-        Hold, Inspection, Outcome, decide_body, decide_stream, legacy_decision,
-    };
+    use crate::stream_policy::{Hold, Inspection, Outcome, Reason, decide_body, decide_stream};
     use crate::telemetry::Correlation;
     use crate::thinking::{Decision, Phase, Request};
 
@@ -98,7 +96,7 @@ mod filter {
                 .map_or(0, |elapsed| elapsed.as_secs())
         }
 
-        fn apply_decision(&self, reason: &'static str, decision: Decision) {
+        fn apply_decision(&self, reason: Reason, decision: Decision) {
             self.context.record_decision(reason, self.phase, decision);
             if decision == Decision::Retry {
                 self.set_http_response_header(":status", Some("503"));
@@ -124,7 +122,7 @@ mod filter {
                     let Some(body) = self.read_prefix(size) else {
                         return self.unclassified();
                     };
-                    decide_body(self.phase, &body, self.request(), now)
+                    decide_body(self.phase, body_kind(&body), self.request(), now)
                 }
             };
             if let Outcome::Report(reason, decision) = decision {
@@ -212,7 +210,7 @@ mod filter {
         fn record_report(&self, report: Observation) {
             if report.thinking_history {
                 self.context.record_decision(
-                    "thinking_history",
+                    Reason::Thinking,
                     Phase::ReleasedStream,
                     Decision::Pass,
                 );
@@ -240,13 +238,19 @@ mod filter {
                 return self.release();
             };
             let now = self.now();
-            let can_hold = !end_of_stream
-                && body_size < MAX_HELD_BYTES
-                && within_budget(self.held_since, now, MAX_HOLD_SECS);
+            let can_hold = Hold {
+                size: body_size,
+                done: end_of_stream,
+                since: self.held_since,
+            }
+            .inspect(now)
+                == Inspection::Wait;
             let verdict = classify(&prefix);
             match decide_stream(verdict, can_hold, self.request(), now) {
                 Outcome::Hold => return Action::Pause,
-                Outcome::Pass(Some(message)) => self.context.warn(message),
+                Outcome::Pass(Some(message)) => {
+                    self.context.warn(crate::diagnostic::warning(message))
+                }
                 Outcome::Pass(None) => {}
                 Outcome::Report(reason, decision) => {
                     self.apply_decision(reason, decision);
@@ -258,7 +262,7 @@ mod filter {
             self.release_stream(
                 body_size,
                 end_of_stream,
-                verdict == Verdict::ThinkingHistory,
+                verdict == Prefix::Rejection(Verdict::ThinkingHistory),
             )
         }
     }
@@ -297,11 +301,10 @@ mod filter {
             );
             self.phase = phase;
             if phase == Phase::Pass || end_of_stream {
-                if phase == Phase::BufferedReply {
-                    self.apply_decision(
-                        "non_message",
-                        legacy_decision(self.started_at, self.now()),
-                    );
+                if let Outcome::Report(reason, decision) =
+                    decide_body(phase, BodyKind::Other, self.request(), self.now())
+                {
+                    self.apply_decision(reason, decision);
                 }
                 return Action::Continue;
             }

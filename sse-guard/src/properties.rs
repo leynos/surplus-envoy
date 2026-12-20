@@ -3,7 +3,7 @@
 //! across growing prefixes and replay partitions through stream_observer.
 use crate::{
     anthropic_wire::{thinking_error, valid_id},
-    classify::{MAX_HELD_BYTES, Verdict, classify},
+    classify::{MAX_HELD_BYTES, Prefix, classify},
     stream_observer::{Observation, StreamObserver},
 };
 use proptest::prelude::*;
@@ -74,6 +74,6 @@ proptest! {
         let result=classify(&prefix);
         prefix.extend_from_slice(b"\ndata: No available sellers\n");
         prefix.extend(suffix);
-        if result!=Verdict::NeedMore {prop_assert_eq!(classify(&prefix),result);}
+        if result!=Prefix::NeedMore {prop_assert_eq!(classify(&prefix),result);}
     }
 }

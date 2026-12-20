@@ -1,7 +1,7 @@
 //! Publish bounded Envoy counters and correlated diagnostics. The released
 //! stream sink owns only observation state and cannot rewrite the response.
 
-use crate::stream_observer::{Observation, StreamObserver, StreamOutcome};
+use crate::stream_observer::StreamOutcome;
 use crate::thinking::{Decision, Phase};
 use proxy_wasm::{
     hostcalls,
@@ -58,48 +58,14 @@ impl Correlation {
             self.warn(&message);
         }
     }
-}
-
-#[derive(Default)]
-pub struct StreamSink {
-    observer: StreamObserver,
-    pub reported: bool,
-}
-
-impl StreamSink {
-    pub fn new(reported: bool) -> Self {
-        Self {
-            reported,
-            ..Self::default()
-        }
-    }
-    pub const fn finished(&self) -> bool {
-        self.observer.is_finished()
-    }
-
-    pub fn push(&mut self, bytes: &[u8], context: &Correlation) {
-        if let Some(result) = self.observer.push(bytes) {
-            self.report(result, context);
-        }
-    }
-
-    pub fn finish(&mut self, context: &Correlation) {
-        if let Some(result) = self.observer.finish() {
-            self.report(result, context);
-        }
-    }
-
-    fn report(&self, observation: Observation, context: &Correlation) {
-        if observation.thinking_history && !self.reported {
-            context.record_decision("thinking_history", Phase::ReleasedStream, Decision::Pass);
-        }
-        let result = observation.outcome.as_str();
+    pub fn record_outcome(&self, outcome: StreamOutcome) {
+        let result = outcome.as_str();
         count(format!("surplus.stream_outcome.{result}"));
-        let level = if observation.outcome == StreamOutcome::Complete {
+        let level = if outcome == StreamOutcome::Complete {
             LogLevel::Info
         } else {
             LogLevel::Warn
         };
-        context.log(level, &format!("stream_outcome result={result}"));
+        self.log(level, &format!("stream_outcome result={result}"));
     }
 }

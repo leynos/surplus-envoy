@@ -24,13 +24,6 @@ pub const REJECTED_CONTENT: [&[u8]; 2] = [b"string_type", b"Input should be a va
 pub const REJECTED_WITHOUT_REASON: [&[u8]; 2] =
     [b"HTTP 422 Unprocessable Entity", b"without a reason"];
 
-/// Release a held stream unchanged once it has been held this long without
-/// a decision. Nothing reaches the client while a stream is held, so Envoy's
-/// stream idle timeout (300 s by default) would otherwise end a long seller
-/// search with a local 504 that is never retried. Releasing first lets the
-/// heartbeats through, and they keep the stream alive.
-pub const MAX_HOLD_SECS: u64 = 240;
-
 /// Release a held stream once this many bytes have arrived without a
 /// decision. Heartbeats are a few bytes each, so this is only a safety valve
 /// that bounds the memory one held stream can use.
@@ -107,6 +100,8 @@ impl FirstEvent<'_> {
                 }
                 _ => {}
             }
+        } else if matches!(self.0.trim_ascii_start().first(), Some(b'{' | b'[' | b'"')) {
+            return Verdict::Unrecognised;
         }
         self.classify_legacy()
     }
@@ -160,34 +155,17 @@ pub enum JsonVerdict {
 /// whose key is never a `type` value, so the two cannot be confused.
 #[must_use]
 pub fn classify_json(prefix: &[u8], complete: bool) -> JsonVerdict {
-    if has_type(prefix, b"message") || prefix.len() >= MAX_HELD_BYTES {
-        JsonVerdict::Pass
-    } else if complete {
-        JsonVerdict::NotAMessage
-    } else {
-        JsonVerdict::NeedMore
+    if prefix.len() >= MAX_HELD_BYTES {
+        return JsonVerdict::Pass;
     }
-}
-
-/// Whether an upstream request path is the Messages endpoint, after the
-/// route's `/anthropic/` prefix rewrite and ignoring any query string such
-/// as `?beta=true`. `count_tokens` and other endpoints return other shapes.
-#[must_use]
-pub fn is_messages_path(path: &str) -> bool {
-    path.split('?')
-        .next()
-        .is_some_and(|path| path.ends_with("/v1/messages"))
-}
-
-/// Whether a stream may be retried, given when the downstream request began
-/// and the retry time budget, both in whole seconds since the Unix epoch.
-///
-/// A retried attempt can spend minutes heartbeating before it fails again,
-/// and Claude Code abandons a request after ten minutes by default, so only
-/// retry while a further attempt could still finish within that limit.
-#[must_use]
-pub fn within_budget(started_at: Option<u64>, now: u64, budget_secs: u64) -> bool {
-    started_at.is_some_and(|start| now.saturating_sub(start) < budget_secs)
+    if !complete {
+        return JsonVerdict::NeedMore;
+    }
+    if serde_json::from_slice::<serde_json::Value>(prefix).is_ok_and(|v| v["type"] == "message") {
+        JsonVerdict::Pass
+    } else {
+        JsonVerdict::NotAMessage
+    }
 }
 
 /// Whether an SSE `data:` line, or any chunk, carries an error event.
@@ -224,7 +202,7 @@ fn has_type(chunk: &[u8], name: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    //! Exercise seller prefixes, endpoint classification and budget limits.
+    //! Exercise seller prefixes and complete response classification.
     use super::*;
     use rstest::rstest;
 
@@ -314,20 +292,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::fresh(Some(1_000), 1_000, true)]
-    #[case::just_inside(Some(1_000), 1_299, true)]
-    #[case::at_budget(Some(1_000), 1_300, false)]
-    #[case::clock_behind_start(Some(1_000), 900, true)]
-    #[case::start_unknown(None, 1_000, false)]
-    fn honours_retry_budget(
-        #[case] started_at: Option<u64>,
-        #[case] now: u64,
-        #[case] expected: bool,
-    ) {
-        assert_eq!(within_budget(started_at, now, 300), expected);
-    }
-
-    #[rstest]
     #[case::message(
         b"{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\"}",
         true,
@@ -336,7 +300,7 @@ mod tests {
     #[case::message_spaced_partial(
         b"{\"id\": \"msg_1\", \"type\": \"message\", \"content\": [",
         false,
-        JsonVerdict::Pass
+        JsonVerdict::NeedMore
     )]
     #[case::error_object(b"{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"No available sellers\"}}", true, JsonVerdict::NotAMessage)]
     #[case::bare_error(b"{\"error\":\"upstream failed\"}", true, JsonVerdict::NotAMessage)]
@@ -351,17 +315,28 @@ mod tests {
     }
 
     #[test]
+    fn nested_message_cannot_release_an_error_prefix() {
+        let start = br#"{"detail":{"type":"message"},"#;
+        assert_eq!(classify_json(start, false), JsonVerdict::NeedMore);
+        let full = [start.as_slice(), br#""type":"error"}"#].concat();
+        assert_eq!(classify_json(&full, true), JsonVerdict::NotAMessage);
+    }
+
+    #[test]
+    fn only_plain_text_can_use_the_non_json_fallback() {
+        assert_eq!(
+            classify(b"data: No available sellers\n\n"),
+            Verdict::NoSellers
+        );
+        assert_eq!(
+            classify(b"data: {\"detail\":\"No available sellers\"}\ndata: junk\n\n"),
+            Verdict::Unrecognised
+        );
+    }
+
+    #[test]
     fn releases_oversized_json_prefix() {
         let prefix = vec![b' '; MAX_HELD_BYTES];
         assert_eq!(classify_json(&prefix, false), JsonVerdict::Pass);
-    }
-
-    #[rstest]
-    #[case::rewritten("/anthropic/v1/messages", true)]
-    #[case::beta_query("/anthropic/v1/messages?beta=true", true)]
-    #[case::count_tokens("/anthropic/v1/messages/count_tokens?beta=true", false)]
-    #[case::models("/anthropic/v1/models", false)]
-    fn recognises_messages_path(#[case] path: &str, #[case] expected: bool) {
-        assert_eq!(is_messages_path(path), expected);
     }
 }

@@ -1,23 +1,23 @@
 //! Decide whether a recognized thinking-history error permits a replay.
-//! The filter translates headers into request facts. This policy checks the
+//! Envoy supplies the first-attempt fact and its router performs replay.
+//! The adapter translates headers into request facts. This policy checks the
 //! response phase, attempt and observed clock before any status rewrite.
 
-use crate::{RETRY_BUDGET_SECS, classify::within_budget};
+use crate::budget::{RETRY_BUDGET_SECS, within_budget};
 
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Phase {
     #[default]
     Pass,
-    BadRequest,
-    Json,
+    Rejected,
+    BufferedReply,
     HeldStream,
     ReleasedStream,
 }
 
 #[derive(Default, Clone, Copy)]
 pub struct Request {
-    pub messages: bool,
-    pub attempt: Option<u32>,
+    pub first_message: bool,
     pub started: Option<u64>,
 }
 
@@ -35,7 +35,7 @@ pub fn retry_thinking(phase: Phase, request: Request, now: u64) -> Decision {
     }
     let in_budget = request.started.is_some_and(|s| s <= now)
         && within_budget(request.started, now, RETRY_BUDGET_SECS);
-    if !matches!((request.messages, request.attempt), (true, Some(1))) {
+    if !request.first_message {
         return Decision::Pass;
     }
     if in_budget {
@@ -50,23 +50,16 @@ mod tests {
     //! Check the complete release, attempt and deadline boundary.
     use super::*;
     const FIRST: Request = Request {
-        messages: true,
-        attempt: Some(1),
+        first_message: true,
         started: Some(10),
     };
 
     #[test]
     fn only_held_rejections_can_retry() {
-        for phase in [Phase::BadRequest, Phase::Json, Phase::HeldStream] {
+        for phase in [Phase::Rejected, Phase::BufferedReply, Phase::HeldStream] {
             assert_eq!(retry_thinking(phase, FIRST, 309), Decision::Retry);
             for now in [9, 310] {
                 assert_eq!(retry_thinking(phase, FIRST, now), Decision::Pass);
-            }
-            for attempt in [None, Some(0), Some(2), Some(21)] {
-                assert_eq!(
-                    retry_thinking(phase, Request { attempt, ..FIRST }, 10),
-                    Decision::Pass
-                );
             }
             for request in [
                 Request {
@@ -74,7 +67,7 @@ mod tests {
                     ..FIRST
                 },
                 Request {
-                    messages: false,
+                    first_message: false,
                     ..FIRST
                 },
             ] {

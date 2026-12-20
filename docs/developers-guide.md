@@ -11,8 +11,8 @@ cannot be replayed. The design record is [ADR 0001](adr/0001-thinking-mode-retry
 envelopes. The SSE decoder joins data fields at a blank delimiter before
 classification. `thinking::retry_thinking` is the pure eligibility policy and
 returns a `Decision`. `stream_observer` recognizes complete, error and
-incomplete outcomes after SSE release. `telemetry::StreamSink` owns the
-observer and emits redacted, request-correlated outcomes. The Wasm adapter
+incomplete outcomes after SSE release. `stream_observer::StreamSink` owns the
+observer and returns a report. The guard records redacted outcomes. The Wasm adapter
 classifies the response, applies retry decisions before release and reports
 released-stream outcomes afterward.
 

@@ -17,6 +17,7 @@ later Lua filter consumes and removes this header before evaluating its
 broader legacy rules. This keeps overlapping legacy matches from triggering
 an additional replay.
 
+The Envoy retry policy performs the replay after a status rewrite.
 Envoy owns attempt counting. The guard relies on the virtual host setting
 `include_request_attempt_count` to replace `x-envoy-attempt-count`.
 

@@ -37,7 +37,8 @@ mod stream_policy;
 mod telemetry;
 pub mod thinking;
 
-const RETRY_BUDGET_SECS: u64 = 300;
+pub mod budget;
+pub mod http_translation;
 
 #[cfg(target_arch = "wasm32")]
 mod filter {
@@ -50,15 +51,16 @@ mod filter {
     use proxy_wasm::traits::{Context, HttpContext};
     use proxy_wasm::types::{Action, LogLevel};
 
-    use crate::classify::{
-        JsonVerdict, MAX_HELD_BYTES, MAX_HOLD_SECS, Verdict, classify, classify_json,
-        is_messages_path, within_budget,
+    use crate::anthropic_wire::valid_id;
+    use crate::budget::{MAX_HOLD_SECS, within_budget};
+    use crate::classify::{MAX_HELD_BYTES, Verdict, classify};
+    use crate::http_translation;
+    use crate::stream_observer::{Observation, StreamSink};
+    use crate::stream_policy::{
+        Hold, Inspection, Outcome, decide_body, decide_stream, legacy_decision,
     };
-
-    use crate::anthropic_wire::{thinking_error, valid_id};
-    use crate::stream_policy::{Outcome, decide_stream, legacy_decision};
-    use crate::telemetry::{Correlation, StreamSink};
-    use crate::thinking::{Decision, Phase, Request, retry_thinking};
+    use crate::telemetry::Correlation;
+    use crate::thinking::{Decision, Phase, Request};
 
     // Response filters run in reverse order. Lua strips this internal
     // marker before its legacy rules can override a Wasm pass decision.
@@ -76,20 +78,6 @@ mod filter {
     #[used]
     #[unsafe(link_section = ".init_array")]
     static REGISTER: extern "C" fn() = register;
-
-    impl Phase {
-        /// Select the response parser before any body bytes are released.
-        fn from_headers(status: Option<&str>, content_type: &str, messages: bool) -> Self {
-            match status {
-                Some("400") if messages => Self::BadRequest,
-                Some("200") if content_type.starts_with("text/event-stream") => Self::HeldStream,
-                Some("200") if messages && content_type.starts_with("application/json") => {
-                    Self::Json
-                }
-                _ => Self::Pass,
-            }
-        }
-    }
 
     #[derive(Default)]
     struct Guard {
@@ -118,42 +106,43 @@ mod filter {
         }
 
         fn request(&self) -> Request {
-            Request {
-                messages: self.messages_request,
-                attempt: self.context.attempt,
-                started: self.started_at,
-            }
+            http_translation::request(self.messages_request, self.context.attempt, self.started_at)
         }
 
-        fn apply_thinking_decision(&self, now: u64) {
-            self.apply_decision(
-                "thinking_history",
-                retry_thinking(self.phase, self.request(), now),
-            );
-        }
-
-        fn on_bad_request(&mut self, size: usize, done: bool) -> Action {
+        fn on_buffered(&mut self, size: usize, done: bool) -> Action {
             let now = self.now();
-            if size > MAX_HELD_BYTES || !within_budget(self.held_since, now, MAX_HOLD_SECS) {
-                return self.pass_unclassified();
-            }
-            if !done {
-                return if size == MAX_HELD_BYTES {
-                    self.pass_unclassified()
-                } else {
-                    Action::Pause
-                };
-            }
-            let Some(body) = self.get_http_response_body(0, size) else {
-                return self.pass_unclassified();
+            let hold = Hold {
+                size,
+                done,
+                since: self.held_since,
             };
-            if thinking_error(&body) {
-                // Lua consumes this marker before applying its legacy 400
-                // rules. Extra error fields must never override our decision.
-                self.set_http_response_header(CHECKED, Some("1"));
-                self.apply_thinking_decision(now);
+            let state = hold.inspect(now);
+            let decision = match state {
+                Inspection::Wait => return Action::Pause,
+                Inspection::Limit => return self.unclassified(),
+                Inspection::Read => {
+                    let Some(body) = self.read_prefix(size) else {
+                        return self.unclassified();
+                    };
+                    decide_body(self.phase, &body, self.request(), now)
+                }
+            };
+            if let Outcome::Report(reason, decision) = decision {
+                if self.phase == Phase::Rejected {
+                    self.set_http_response_header(CHECKED, Some("1"));
+                }
+                self.apply_decision(reason, decision);
             }
             self.release()
+        }
+
+        fn unclassified(&mut self) -> Action {
+            if self.phase == Phase::Rejected {
+                self.pass_unclassified()
+            } else {
+                self.context.warn("passing unclassified buffered response");
+                self.release()
+            }
         }
 
         // A partial body cannot rule out an overlap. Suppress the Lua
@@ -203,7 +192,10 @@ mod filter {
                 let Some(sink) = self.stream.as_mut() else {
                     break;
                 };
-                sink.push(&chunk, &self.context);
+                if let Some(report) = sink.push(&chunk) {
+                    self.record_report(report);
+                    return;
+                }
                 offset += chunk.len();
                 if sink.finished() {
                     break;
@@ -217,19 +209,20 @@ mod filter {
             }
         }
 
-        fn finish_stream(&mut self) {
-            if let Some(sink) = self.stream.as_mut() {
-                sink.finish(&self.context);
+        fn record_report(&self, report: Observation) {
+            if report.thinking_history {
+                self.context.record_decision(
+                    "thinking_history",
+                    Phase::ReleasedStream,
+                    Decision::Pass,
+                );
             }
+            self.context.record_outcome(report.outcome);
         }
 
-        fn wait_for_prefix(&mut self) -> Action {
-            if within_budget(self.held_since, self.now(), MAX_HOLD_SECS) {
-                Action::Pause
-            } else {
-                self.context
-                    .warn("releasing Surplus response held too long without a decision");
-                self.release()
+        fn finish_stream(&mut self) {
+            if let Some(report) = self.stream.as_mut().and_then(StreamSink::finish) {
+                self.record_report(report);
             }
         }
 
@@ -268,27 +261,6 @@ mod filter {
                 verdict == Verdict::ThinkingHistory,
             )
         }
-
-        fn on_json_body(&mut self, body_size: usize, end_of_stream: bool) -> Action {
-            let Some(prefix) = self.read_prefix(body_size) else {
-                return self.release();
-            };
-            match classify_json(&prefix, end_of_stream) {
-                JsonVerdict::NeedMore => self.wait_for_prefix(),
-                JsonVerdict::NotAMessage if thinking_error(&prefix) => {
-                    self.apply_thinking_decision(self.now());
-                    self.release()
-                }
-                JsonVerdict::NotAMessage => {
-                    self.apply_decision(
-                        "non_message",
-                        legacy_decision(self.started_at, self.now()),
-                    );
-                    self.release()
-                }
-                JsonVerdict::Pass => self.release(),
-            }
-        }
     }
 
     impl Context for Guard {}
@@ -308,11 +280,10 @@ mod filter {
             self.context.id = self
                 .get_http_request_header("x-request-id")
                 .filter(|id| valid_id(id));
-            self.messages_request = self.get_http_request_header(":method").as_deref()
-                == Some("POST")
-                && self
-                    .get_http_request_header(":path")
-                    .is_some_and(|path| is_messages_path(&path));
+            self.messages_request = http_translation::messages_post(
+                self.get_http_request_header(":method").as_deref(),
+                self.get_http_request_header(":path").as_deref(),
+            );
             Action::Continue
         }
 
@@ -326,7 +297,7 @@ mod filter {
             );
             self.phase = phase;
             if phase == Phase::Pass || end_of_stream {
-                if phase == Phase::Json {
+                if phase == Phase::BufferedReply {
                     self.apply_decision(
                         "non_message",
                         legacy_decision(self.started_at, self.now()),
@@ -342,8 +313,10 @@ mod filter {
             match self.phase {
                 Phase::Pass => Action::Continue,
                 Phase::ReleasedStream => self.on_released_stream(body_size, end_of_stream),
-                Phase::BadRequest => self.on_bad_request(body_size, end_of_stream),
-                Phase::Json => self.on_json_body(body_size, end_of_stream),
+
+                Phase::Rejected | Phase::BufferedReply => {
+                    self.on_buffered(body_size, end_of_stream)
+                }
                 Phase::HeldStream => self.on_held_stream(body_size, end_of_stream),
             }
         }

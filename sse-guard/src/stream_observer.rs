@@ -98,6 +98,33 @@ fn terminal(event: crate::sse::Event) -> Option<(StreamOutcome, bool)> {
     (kind == Some("message_stop")).then_some((StreamOutcome::Complete, false))
 }
 
+/// Suppress duplicate rejection diagnostics without changing the outcome.
+#[derive(Default)]
+pub struct StreamSink {
+    observer: StreamObserver,
+    reported: bool,
+}
+
+impl StreamSink {
+    pub fn new(reported: bool) -> Self {
+        Self {
+            reported,
+            ..Self::default()
+        }
+    }
+    pub const fn finished(&self) -> bool {
+        self.observer.is_finished()
+    }
+    pub fn push(&mut self, bytes: &[u8]) -> Option<Observation> {
+        let mut report = self.observer.push(bytes)?;
+        report.thinking_history &= !self.reported;
+        Some(report)
+    }
+    pub fn finish(&mut self) -> Option<Observation> {
+        self.observer.finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Check terminal event framing and bounded observation across chunks.
@@ -146,7 +173,7 @@ mod tests {
     #[test]
     fn split_error_event_keeps_thinking_classification() {
         let stream = b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"The `reasoning_content` in the thinking mode must be passed back to the API.\"}}\n\n";
-        let mut observer = StreamObserver::default();
+        let mut observer = StreamSink::new(false);
         let mut actual = None;
         let padded = [
             b"data: ".as_slice(),
@@ -154,6 +181,9 @@ mod tests {
             &stream[b"event: error\ndata: ".len()..],
         ]
         .concat();
+        let already_reported = StreamSink::new(true).push(&padded).unwrap();
+        assert_eq!(already_reported.outcome, StreamOutcome::Error);
+        assert!(!already_reported.thinking_history);
         for byte in padded.chunks(3) {
             actual = observer.push(byte).or(actual);
         }

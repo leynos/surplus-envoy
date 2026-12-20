@@ -3,10 +3,10 @@ use crate::thinking::{Decision, Phase};
 
 pub fn fields(reason: &'static str, phase: Phase, decision: Decision) -> Option<(String, String)> {
     let phase = match phase {
-        Phase::BadRequest => "http_400",
+        Phase::Rejected => "http_400",
         Phase::HeldStream => "held_sse",
         Phase::ReleasedStream => "released_sse",
-        Phase::Json => "http_200",
+        Phase::BufferedReply => "http_200",
         Phase::Pass => return None,
     };
     let action = if decision == Decision::Retry {
@@ -27,7 +27,7 @@ mod tests {
     #[test]
     fn bounded_names_match_journal_values() {
         assert_eq!(
-            fields("thinking_history", Phase::BadRequest, Decision::Retry),
+            fields("thinking_history", Phase::Rejected, Decision::Retry),
             Some((
                 "surplus.thinking_history.http_400.retry".into(),
                 "thinking_history phase=http_400 decision=retry".into()

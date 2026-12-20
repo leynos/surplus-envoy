@@ -40,6 +40,8 @@ OVERLAP["error"]["detail"] = [
 ]
 OVERLAP_ERROR = json.dumps(OVERLAP)
 ESCAPED = OVERLAP_ERROR.replace("reasoning_content", r"reasoning\u005fcontent")
+NESTED = json.dumps({"detail": {"type": "message"}, **json.loads(ERROR)})
+MALFORMED = json.dumps({"detail": "No available sellers", **json.loads(ERROR)})
 LARGE_ERROR = json.dumps({**OVERLAP, "padding": "x" * 70000})
 ACCEPT_BODY = json.dumps(
     {
@@ -113,6 +115,10 @@ SCENARIOS = (
         2,
         decisions=(("http_200", "retry"), ("http_200", "pass")),
     ),
+    Scenario(
+        "nested", False, 200, 2, decisions=(("http_200", "retry"), ("http_200", "pass"))
+    ),
+    Scenario("malformed", True, 200, 1, "error"),
     Scenario("large", False, 400, 1),
     Scenario("invalid", False, 400, 1),
     Scenario(
@@ -155,6 +161,7 @@ EXPECTED_BODIES = {
     "wrapped": ERROR,
     "overlap": OVERLAP_ERROR,
     "large": LARGE_ERROR,
+    "nested": NESTED,
     "escaped": ESCAPED,
     "encoded": ESCAPED,
 }
@@ -175,6 +182,10 @@ def fixtures(folder):
     (cases / "escaped.body").write_text(ESCAPED)
     (cases / "escaped.status").write_text("400")
     (cases / "encoded.body").write_text(ESCAPED)
+    (cases / "nested.body").write_text(NESTED)
+    (cases / "malformed.sse").write_text(
+        f"event: error\ndata: {MALFORMED}\ndata: junk\n\n"
+    )
     (cases / "large.body").write_text(LARGE_ERROR)
     (cases / "large.status").write_text("400")
     (cases / "overlap.body").write_text(OVERLAP_ERROR)
@@ -392,6 +403,8 @@ def assert_response(scenario, stream, response, data):
             "large",
             "escaped",
             "encoded",
+            "nested",
+            "malformed",
         )
     )
 

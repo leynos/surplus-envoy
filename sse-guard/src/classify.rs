@@ -63,13 +63,17 @@ pub enum Verdict {
 
 /// Classify the buffered start of an event stream.
 ///
-/// Only complete lines are considered, so a `data:` line split across body
-/// chunks waits for the rest of the line instead of being misread.
+/// Only dispatch complete events. A second data field can change the
+/// meaning of an otherwise complete JSON line.
 #[must_use]
 pub fn classify(prefix: &[u8]) -> Verdict {
-    let prefix = &prefix[..prefix.len().min(MAX_HELD_BYTES)];
-    if let Some(line) = first_data_line(prefix) {
-        return FirstEvent(&line[b"data:".len()..]).classify();
+    let mut decoder = crate::sse::Decoder::default();
+    if let Some(event) = prefix
+        .iter()
+        .take(MAX_HELD_BYTES)
+        .find_map(|&b| decoder.accept(b))
+    {
+        return FirstEvent(&event.data).classify();
     }
     if prefix.len() >= MAX_HELD_BYTES {
         Verdict::Pass
@@ -220,6 +224,7 @@ fn has_type(chunk: &[u8], name: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    //! Exercise seller prefixes, endpoint classification and budget limits.
     use super::*;
     use rstest::rstest;
 
@@ -236,7 +241,7 @@ mod tests {
         Verdict::NoSellers
     )]
     #[case::no_sellers_without_heartbeats(
-        b"data: {\"error\":{\"message\":\"No available sellers for model 'x'\"}}\n",
+        b"data: {\"error\":{\"message\":\"No available sellers for model 'x'\"}}\n\n",
         Verdict::NoSellers
     )]
     #[case::message_start(
@@ -244,37 +249,37 @@ mod tests {
         Verdict::Pass
     )]
     #[case::rejected_content_in_stream(
-        b"data: {\"detail\":[{\"type\":\"string_type\",\"loc\":[\"body\",\"messages\",19,\"user\",\"content\",\"str\"],\"msg\":\"Input should be a valid string\"}]}\n",
+        b"data: {\"detail\":[{\"type\":\"string_type\",\"loc\":[\"body\",\"messages\",19,\"user\",\"content\",\"str\"],\"msg\":\"Input should be a valid string\"}]}\n\n",
         Verdict::RejectedContent
     )]
     #[case::rejected_content_as_error_event(
-        b"event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"[{'type': 'string_type', 'msg': 'Input should be a valid string'}]\"}}\n",
+        b"event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"[{'type': 'string_type', 'msg': 'Input should be a valid string'}]\"}}\n\n",
         Verdict::RejectedContent
     )]
     #[case::rejected_without_reason_in_stream(
-        b"data: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"upstream rejected the request (HTTP 422 Unprocessable Entity) without a reason\"}}\n",
+        b"data: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"upstream rejected the request (HTTP 422 Unprocessable Entity) without a reason\"}}\n\n",
         Verdict::RejectedWithoutReason
     )]
     #[case::rejected_without_reason_with_support_note(
-        b"event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"upstream rejected the request (HTTP 422 Unprocessable Entity) without a reason. Unusual bug? Email support\"}}\n",
+        b"event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"upstream rejected the request (HTTP 422 Unprocessable Entity) without a reason. Unusual bug? Email support\"}}\n\n",
         Verdict::RejectedWithoutReason
     )]
     #[case::explained_422_is_not_retried(
-        b"data: {\"type\":\"error\",\"error\":{\"message\":\"upstream rejected the request (HTTP 422 Unprocessable Entity): max_tokens too large\"}}\n",
+        b"data: {\"type\":\"error\",\"error\":{\"message\":\"upstream rejected the request (HTTP 422 Unprocessable Entity): max_tokens too large\"}}\n\n",
         Verdict::OtherError
     )]
-    #[case::spaced_ping(b"event: ping\ndata: {\"type\": \"ping\"}\n", Verdict::Pass)]
+    #[case::spaced_ping(b"event: ping\ndata: {\"type\": \"ping\"}\n\n", Verdict::Pass)]
     #[case::spaced_error(
-        b"data: {\"type\": \"error\", \"error\": {\"type\": \"overloaded_error\"}}\n",
+        b"data: {\"type\": \"error\", \"error\": {\"type\": \"overloaded_error\"}}\n\n",
         Verdict::OtherError
     )]
-    #[case::unrecognised(b"data: {\"detail\":\"something new\"}\n", Verdict::Unrecognised)]
+    #[case::unrecognised(b"data: {\"detail\":\"something new\"}\n\n", Verdict::Unrecognised)]
     #[case::other_error(
         b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n",
         Verdict::OtherError
     )]
     #[case::content_mentioning_error_is_not_an_error(
-        b"data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"the \\\"error\\\" field\"}}\n",
+        b"data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"the \\\"error\\\" field\"}}\n\n",
         Verdict::Unrecognised
     )]
     #[case::later_no_sellers_is_not_first_event(

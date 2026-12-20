@@ -25,9 +25,14 @@
 
 pub mod anthropic_wire;
 pub mod classify;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod diagnostic;
 #[cfg(test)]
 mod properties;
+mod sse;
 pub mod stream_observer;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod stream_policy;
 #[cfg(target_arch = "wasm32")]
 mod telemetry;
 pub mod thinking;
@@ -50,8 +55,8 @@ mod filter {
         is_messages_path, within_budget,
     };
 
-    use crate::RETRY_BUDGET_SECS;
     use crate::anthropic_wire::{thinking_error, valid_id};
+    use crate::stream_policy::{Outcome, decide_stream, legacy_decision};
     use crate::telemetry::{Correlation, StreamSink};
     use crate::thinking::{Decision, Phase, Request, retry_thinking};
 
@@ -106,25 +111,30 @@ mod filter {
         }
 
         fn apply_decision(&self, reason: &'static str, decision: Decision) {
-            self.context.decision(reason, self.phase, decision);
+            self.context.record_decision(reason, self.phase, decision);
             if decision == Decision::Retry {
                 self.set_http_response_header(":status", Some("503"));
             }
         }
 
-        fn apply_thinking_decision(&self, now: u64) -> Decision {
-            let request = Request {
+        fn request(&self) -> Request {
+            Request {
                 messages: self.messages_request,
                 attempt: self.context.attempt,
                 started: self.started_at,
-            };
-            let decision = retry_thinking(self.phase, request, now);
-            self.apply_decision("thinking_history", decision);
-            decision
+            }
+        }
+
+        fn apply_thinking_decision(&self, now: u64) {
+            self.apply_decision(
+                "thinking_history",
+                retry_thinking(self.phase, self.request(), now),
+            );
         }
 
         fn on_bad_request(&mut self, size: usize, done: bool) -> Action {
-            if size > MAX_HELD_BYTES || !within_budget(self.held_since, self.now(), MAX_HOLD_SECS) {
+            let now = self.now();
+            if size > MAX_HELD_BYTES || !within_budget(self.held_since, now, MAX_HOLD_SECS) {
                 return self.pass_unclassified();
             }
             if !done {
@@ -141,7 +151,7 @@ mod filter {
                 // Lua consumes this marker before applying its legacy 400
                 // rules. Extra error fields must never override our decision.
                 self.set_http_response_header(CHECKED, Some("1"));
-                self.apply_thinking_decision(self.now());
+                self.apply_thinking_decision(now);
             }
             self.release()
         }
@@ -158,16 +168,6 @@ mod filter {
         fn release(&mut self) -> Action {
             self.phase = Phase::Pass;
             Action::Continue
-        }
-
-        fn apply_legacy_decision(&self, reason: &'static str, now: u64) -> Decision {
-            let decision = if within_budget(self.started_at, now, RETRY_BUDGET_SECS) {
-                Decision::Retry
-            } else {
-                Decision::Pass
-            };
-            self.apply_decision(reason, decision);
-            decision
         }
 
         fn on_released_stream(&mut self, size: usize, end_of_stream: bool) -> Action {
@@ -191,12 +191,15 @@ mod filter {
             let mut offset = 0;
             while offset < body_size {
                 let requested = (body_size - offset).min(MAX_HELD_BYTES);
-                let chunk = self
+                let Some(chunk) = self
                     .get_http_response_body(offset, requested)
-                    .unwrap_or_default();
-                if chunk.is_empty() {
-                    break;
-                }
+                    .filter(|bytes| !bytes.is_empty())
+                else {
+                    self.context
+                        .warn("stopping observation after a stream read failure");
+                    self.finish_stream();
+                    return;
+                };
                 let Some(sink) = self.stream.as_mut() else {
                     break;
                 };
@@ -230,59 +233,46 @@ mod filter {
             }
         }
 
-        fn on_held_stream(&mut self, body_size: usize, end_of_stream: bool) -> Action {
-            let prefix = self
-                .get_http_response_body(0, body_size.min(MAX_HELD_BYTES))
-                .unwrap_or_default();
-            let verdict = classify(&prefix);
-            let decision = self.decide_stream(verdict, body_size, end_of_stream);
-            match decision {
-                None => Action::Pause,
-                Some(Decision::Retry) => self.release(),
-                Some(Decision::Pass) => self.release_stream(
-                    body_size,
-                    end_of_stream,
-                    verdict == Verdict::ThinkingHistory,
-                ),
+        fn read_prefix(&self, size: usize) -> Option<Vec<u8>> {
+            let bytes = self.get_http_response_body(0, size.min(MAX_HELD_BYTES));
+            if bytes.is_none() {
+                self.context
+                    .warn("passing unclassified response after a body read failure");
             }
+            bytes
         }
 
-        fn decide_stream(
-            &self,
-            verdict: Verdict,
-            body_size: usize,
-            end_of_stream: bool,
-        ) -> Option<Decision> {
+        fn on_held_stream(&mut self, body_size: usize, end_of_stream: bool) -> Action {
+            let Some(prefix) = self.read_prefix(body_size) else {
+                return self.release();
+            };
             let now = self.now();
-            match verdict {
-                Verdict::NeedMore if !end_of_stream && body_size < MAX_HELD_BYTES => {
-                    if within_budget(self.held_since, now, MAX_HOLD_SECS) {
-                        return None;
+            let can_hold = !end_of_stream
+                && body_size < MAX_HELD_BYTES
+                && within_budget(self.held_since, now, MAX_HOLD_SECS);
+            let verdict = classify(&prefix);
+            match decide_stream(verdict, can_hold, self.request(), now) {
+                Outcome::Hold => return Action::Pause,
+                Outcome::Pass(Some(message)) => self.context.warn(message),
+                Outcome::Pass(None) => {}
+                Outcome::Report(reason, decision) => {
+                    self.apply_decision(reason, decision);
+                    if decision == Decision::Retry {
+                        return self.release();
                     }
-                    self.context
-                        .warn("releasing stream held too long without an event");
                 }
-                Verdict::NoSellers => return Some(self.apply_legacy_decision("no_sellers", now)),
-                Verdict::RejectedContent => {
-                    return Some(self.apply_legacy_decision("rejected_content", now));
-                }
-                Verdict::RejectedWithoutReason => {
-                    return Some(self.apply_legacy_decision("unexplained_422", now));
-                }
-                Verdict::ThinkingHistory => return Some(self.apply_thinking_decision(now)),
-                Verdict::OtherError => self.context.warn("passing stream error through"),
-                Verdict::Unrecognised => self
-                    .context
-                    .warn("passing stream with an unrecognised first event"),
-                Verdict::NeedMore | Verdict::Pass => {}
             }
-            Some(Decision::Pass)
+            self.release_stream(
+                body_size,
+                end_of_stream,
+                verdict == Verdict::ThinkingHistory,
+            )
         }
 
         fn on_json_body(&mut self, body_size: usize, end_of_stream: bool) -> Action {
-            let prefix = self
-                .get_http_response_body(0, body_size.min(MAX_HELD_BYTES))
-                .unwrap_or_default();
+            let Some(prefix) = self.read_prefix(body_size) else {
+                return self.release();
+            };
             match classify_json(&prefix, end_of_stream) {
                 JsonVerdict::NeedMore => self.wait_for_prefix(),
                 JsonVerdict::NotAMessage if thinking_error(&prefix) => {
@@ -290,7 +280,10 @@ mod filter {
                     self.release()
                 }
                 JsonVerdict::NotAMessage => {
-                    self.apply_legacy_decision("non_message", self.now());
+                    self.apply_decision(
+                        "non_message",
+                        legacy_decision(self.started_at, self.now()),
+                    );
                     self.release()
                 }
                 JsonVerdict::Pass => self.release(),
@@ -334,7 +327,10 @@ mod filter {
             self.phase = phase;
             if phase == Phase::Pass || end_of_stream {
                 if phase == Phase::Json {
-                    self.apply_legacy_decision("non_message", self.now());
+                    self.apply_decision(
+                        "non_message",
+                        legacy_decision(self.started_at, self.now()),
+                    );
                 }
                 return Action::Continue;
             }

@@ -162,7 +162,7 @@ static_resources:
             # Surplus answers 200 text/event-stream at once and heartbeats
             # while it looks for a seller; when none is free, the first event
             # is a "No available sellers" error, too late for a status retry.
-            # sse-guard holds the 200 headers until the first data line and,
+            # sse-guard holds the 200 headers until the first complete data event and,
             # for that error, rewrites the withheld status to 503 so the 5xx
             # policy retries it. (A local reply from an upstream filter would
             # not be retried.) It stops 300 s after the downstream request

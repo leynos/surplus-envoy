@@ -13,6 +13,7 @@ thread_local! {
     static COUNTERS: RefCell<BTreeMap<String, u32>> = const { RefCell::new(BTreeMap::new()) };
 }
 
+/// Counter errors must not change replay eligibility or delivery.
 fn count(name: String) {
     COUNTERS.with_borrow_mut(|ids| {
         let id = match ids.entry(name) {
@@ -35,6 +36,7 @@ pub struct Correlation {
 }
 
 impl Correlation {
+    // A failed journal write cannot justify replaying a response.
     fn log(&self, level: LogLevel, message: &str) {
         let id = self.id.as_deref().unwrap_or("unknown");
         let attempt = self
@@ -50,21 +52,11 @@ impl Correlation {
         self.log(LogLevel::Warn, message);
     }
 
-    pub fn decision(&self, reason: &'static str, phase: Phase, decision: Decision) {
-        let phase = match phase {
-            Phase::BadRequest => "http_400",
-            Phase::HeldStream => "held_sse",
-            Phase::ReleasedStream => "released_sse",
-            Phase::Json => "http_200",
-            Phase::Pass => return,
-        };
-        let action = if decision == Decision::Retry {
-            "retry"
-        } else {
-            "pass"
-        };
-        count(format!("surplus.{reason}.{phase}.{action}"));
-        self.warn(&format!("{reason} phase={phase} decision={action}"));
+    pub fn record_decision(&self, reason: &'static str, phase: Phase, decision: Decision) {
+        if let Some((metric, message)) = crate::diagnostic::fields(reason, phase, decision) {
+            count(metric);
+            self.warn(&message);
+        }
     }
 }
 
@@ -99,7 +91,7 @@ impl StreamSink {
 
     fn report(&self, observation: Observation, context: &Correlation) {
         if observation.thinking_history && !self.reported {
-            context.decision("thinking_history", Phase::ReleasedStream, Decision::Pass);
+            context.record_decision("thinking_history", Phase::ReleasedStream, Decision::Pass);
         }
         let result = observation.outcome.as_str();
         count(format!("surplus.stream_outcome.{result}"));

@@ -124,7 +124,7 @@ ______________________________________________________________________
   rejections above to `503`, so the `5xx` policy retries them. It asks for
   `identity` encoding so a compressed body cannot hide the match.
 - **`sse-guard` Wasm filter**: for a `200 text/event-stream` response it holds
-  the headers and buffers heartbeats until the first `data:` line. A
+  the headers and buffers heartbeats until the first complete data event. A
   recognised transient error becomes a `503` before release. At most
   64 KiB is held by Wasm. On the Messages endpoint the guard also inspects
   plain `400` responses and non-streaming `200 application/json` replies.

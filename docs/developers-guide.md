@@ -7,8 +7,9 @@ and permits at most one retry for the first eligible Messages attempt. The
 policy uses the existing 300-second request budget. A released SSE response
 cannot be replayed. The design record is [ADR 0001](adr/0001-thinking-mode-retry.md).
 
-`anthropic_wire::thinking_error` recognizes complete JSON and SSE error
-envelopes. `thinking::retry_thinking` is the pure eligibility policy and
+`anthropic_wire::thinking_error` recognizes complete JSON error
+envelopes. The SSE decoder joins data fields at a blank delimiter before
+classification. `thinking::retry_thinking` is the pure eligibility policy and
 returns a `Decision`. `stream_observer` recognizes complete, error and
 incomplete outcomes after SSE release. `telemetry::StreamSink` owns the
 observer and emits redacted, request-correlated outcomes. The Wasm adapter
@@ -30,3 +31,16 @@ PyYAML, Podman and VidaiMock 0.5.0 and runs with
 with `fizz Thinking.fizz` in a scratch copy of the tests directory.
 See the [README](../README.md)
 for its scratch-directory example and model scope.
+
+## Envoy contract
+
+The Messages virtual host in `surplus-envoy.yaml` sets
+`include_request_attempt_count: true`. The guard reads
+`x-envoy-attempt-count` in `on_http_request_headers`. Only the canonical value
+`1` permits a thinking-mode retry. See the [counter names](../README.md#thinking-mode-retries)
+for the stable decision and outcome fields.
+
+The `proptest` development dependency drives `sse-guard/src/properties.rs`.
+It checks identifier syntax, exact error envelopes, stable prefix decisions
+and chunk-independent observation. The `stream_policy` and `diagnostic`
+modules compute actions and telemetry fields without Envoy host calls.

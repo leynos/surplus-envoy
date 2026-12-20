@@ -6,13 +6,11 @@ const MESSAGE: &str =
     "The `reasoning_content` in the thinking mode must be passed back to the API.";
 
 /// Match the error envelope and the exact diagnostic, with optional request ID.
+/// This is classification only. Malformed or incomplete JSON does not match
+/// and is left to the existing response policy.
 /// Never treat a quoted example in a message or tool result as a rejection.
 #[must_use]
 pub fn thinking_error(body: &[u8]) -> bool {
-    const FIELD: &[u8] = b"reasoning_content";
-    if !body.windows(FIELD.len()).any(|w| w == FIELD) {
-        return false;
-    }
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return false;
     };
@@ -43,6 +41,7 @@ pub(crate) fn valid_id(id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    //! Check exact envelope recognition and rejection of malformed JSON.
     use super::*;
     use crate::classify::{Verdict, classify};
     use serde_json::json;
@@ -69,6 +68,10 @@ mod tests {
         assert!(!thinking_error(quoted.to_string().as_bytes()));
         let event = format!(": heartbeat\n\nevent: error\ndata: {body}\r\n");
         assert_eq!(classify(event.trim_end().as_bytes()), Verdict::NeedMore);
+        assert_eq!(classify(event.as_bytes()), Verdict::NeedMore);
+        let extra = format!("{event}data: junk\n\n");
+        assert_ne!(classify(extra.as_bytes()), Verdict::ThinkingHistory);
+        let event = format!("{event}\r\n");
         assert_eq!(classify(event.as_bytes()), Verdict::ThinkingHistory);
         let coalesced = format!("data: {quoted}\n\n{event}");
         assert_eq!(classify(coalesced.as_bytes()), Verdict::Pass);

@@ -1,4 +1,6 @@
 //! Exercise the wire boundary independently of the Envoy callback schedule.
+//! Generate identifiers and envelopes for anthropic_wire, compare classify
+//! across growing prefixes and replay partitions through stream_observer.
 use crate::{
     anthropic_wire::{thinking_error, valid_id},
     classify::{MAX_HELD_BYTES, Verdict, classify},

@@ -39,6 +39,7 @@ OVERLAP["error"]["detail"] = [
     {"type": "extra_forbidden", "loc": ["body", "reasoning_content"]}
 ]
 OVERLAP_ERROR = json.dumps(OVERLAP)
+ESCAPED = OVERLAP_ERROR.replace("reasoning_content", r"reasoning\u005fcontent")
 LARGE_ERROR = json.dumps({**OVERLAP, "padding": "x" * 70000})
 ACCEPT_BODY = json.dumps(
     {
@@ -98,6 +99,20 @@ SCENARIOS = (
         "error",
         (("held_sse", "retry"), ("held_sse", "pass")),
     ),
+    Scenario(
+        "escaped",
+        False,
+        400,
+        2,
+        decisions=(("http_400", "retry"), ("http_400", "pass")),
+    ),
+    Scenario(
+        "encoded",
+        False,
+        200,
+        2,
+        decisions=(("http_200", "retry"), ("http_200", "pass")),
+    ),
     Scenario("large", False, 400, 1),
     Scenario("invalid", False, 400, 1),
     Scenario(
@@ -140,6 +155,8 @@ EXPECTED_BODIES = {
     "wrapped": ERROR,
     "overlap": OVERLAP_ERROR,
     "large": LARGE_ERROR,
+    "escaped": ESCAPED,
+    "encoded": ESCAPED,
 }
 
 
@@ -155,6 +172,9 @@ def fixtures(folder):
     (cases / "wrapped.body").write_text(ERROR)
     (cases / "legacy-once.body").write_text('{"error":"extra_forbidden: reasoning"}')
     (cases / "legacy-once.status").write_text("400")
+    (cases / "escaped.body").write_text(ESCAPED)
+    (cases / "escaped.status").write_text("400")
+    (cases / "encoded.body").write_text(ESCAPED)
     (cases / "large.body").write_text(LARGE_ERROR)
     (cases / "large.status").write_text("400")
     (cases / "overlap.body").write_text(OVERLAP_ERROR)
@@ -362,7 +382,17 @@ def assert_response(scenario, stream, response, data):
         in ("ok", "once", "late", "legacy-once", "generic-once", "incomplete-once")
     )
     assert data.count(b"private-marker") == int(
-        scenario in ("always", "invalid", "late", "wrapped", "overlap", "large")
+        scenario
+        in (
+            "always",
+            "invalid",
+            "late",
+            "wrapped",
+            "overlap",
+            "large",
+            "escaped",
+            "encoded",
+        )
     )
 
 

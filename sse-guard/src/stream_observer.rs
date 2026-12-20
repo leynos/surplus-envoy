@@ -4,6 +4,7 @@
 
 use serde_json::Value;
 
+#[cfg(test)]
 const MAX_LINE_BYTES: usize = crate::classify::MAX_HELD_BYTES;
 
 /// A redacted conclusion about a released stream.
@@ -33,121 +34,43 @@ pub struct Observation {
     pub thinking_history: bool,
 }
 
-/// Incrementally reads SSE lines while retaining no more than one bounded line.
+/// Consume framed events without holding the downstream response.
 #[derive(Default)]
 pub struct StreamObserver {
-    line: Vec<u8>,
-    overlong_line: bool,
-    error_event: bool,
-    pending_stop: bool,
-    data_seen: bool,
+    decoder: crate::sse::Decoder,
     finished: bool,
 }
 
 impl StreamObserver {
-    /// Whether a terminal outcome has already been returned.
     #[must_use]
     pub const fn is_finished(&self) -> bool {
         self.finished
     }
 
-    /// Consume bytes without delaying or changing the response body.
     pub fn push(&mut self, bytes: &[u8]) -> Option<Observation> {
         if self.finished {
             return None;
         }
-        bytes.iter().find_map(|&byte| self.accept_byte(byte))
+        bytes
+            .iter()
+            .filter_map(|&b| self.decoder.accept(b))
+            .find_map(terminal)
+            .map(|(outcome, thinking)| {
+                self.finished = true;
+                Observation {
+                    outcome,
+                    thinking_history: thinking,
+                }
+            })
     }
 
-    fn accept_byte(&mut self, byte: u8) -> Option<Observation> {
-        match byte {
-            b'\n' => return self.finish_line(),
-            _ if self.overlong_line => {}
-            _ if self.line.len() < MAX_LINE_BYTES => self.line.push(byte),
-            _ => {
-                self.overlong_line = true;
-                self.line.clear();
-            }
-        }
-        None
-    }
-
-    /// Finish after downstream EOF or filter teardown.
     pub fn finish(&mut self) -> Option<Observation> {
-        if self.finished {
-            return None;
-        }
-        if !self.line.is_empty() || self.overlong_line {
-            if let Some(observation) = self.process_line() {
-                return Some(observation);
-            }
-            self.line.clear();
-            self.overlong_line = false;
-        }
-        let outcome = if self.error_event {
-            StreamOutcome::Error
-        } else {
-            StreamOutcome::Incomplete
-        };
-        Some(self.complete(outcome, false))
+        (!self.finished).then(|| self.complete(StreamOutcome::Incomplete, false))
     }
 
-    /// Current retained bytes, exposed for the boundedness regression test.
     #[cfg(test)]
     fn retained_bytes(&self) -> usize {
-        self.line.len()
-    }
-
-    fn finish_line(&mut self) -> Option<Observation> {
-        if self.overlong_line {
-            self.overlong_line = false;
-            self.pending_stop = false;
-            self.line.clear();
-            return None;
-        }
-        let observation = self.process_line();
-        self.line.clear();
-        observation
-    }
-
-    fn process_line(&mut self) -> Option<Observation> {
-        let line = self.line.strip_suffix(b"\r").unwrap_or(&self.line);
-        if line.is_empty() {
-            self.data_seen = false;
-            if self.error_event {
-                return Some(self.complete(StreamOutcome::Error, false));
-            }
-            return self
-                .pending_stop
-                .then(|| self.complete(StreamOutcome::Complete, false));
-        }
-        if let Some(value) = line.strip_prefix(b"event:") {
-            self.error_event = value.trim_ascii() == b"error";
-            return None;
-        }
-        let data = line.strip_prefix(b"data:")?;
-        // A second data field changes the event payload. It cannot confirm
-        // a terminal object parsed from the first line alone.
-        if self.data_seen {
-            self.pending_stop = false;
-            return None;
-        }
-        self.data_seen = true;
-        let data = data.strip_prefix(b" ").unwrap_or(data);
-        let Ok(value) = serde_json::from_slice::<Value>(data) else {
-            return None;
-        };
-        match value["type"].as_str() {
-            Some("message_stop") => {
-                self.pending_stop = true;
-                None
-            }
-            Some("error") => Some(self.complete(
-                StreamOutcome::Error,
-                crate::anthropic_wire::thinking_envelope(&value),
-            )),
-            _ => None,
-        }
+        self.decoder.retained_bytes()
     }
 
     fn complete(&mut self, outcome: StreamOutcome, thinking_history: bool) -> Observation {
@@ -159,8 +82,25 @@ impl StreamObserver {
     }
 }
 
+fn terminal(event: crate::sse::Event) -> Option<(StreamOutcome, bool)> {
+    let value = (!event.oversized)
+        .then(|| serde_json::from_slice::<Value>(&event.data).ok())
+        .flatten();
+    let kind = value.as_ref().and_then(|v| v["type"].as_str());
+    if event.error || kind == Some("error") {
+        return Some((
+            StreamOutcome::Error,
+            value
+                .as_ref()
+                .is_some_and(crate::anthropic_wire::thinking_envelope),
+        ));
+    }
+    (kind == Some("message_stop")).then_some((StreamOutcome::Complete, false))
+}
+
 #[cfg(test)]
 mod tests {
+    //! Check terminal event framing and bounded observation across chunks.
     use super::*;
 
     #[test]
@@ -181,17 +121,26 @@ mod tests {
         assert_eq!(observer.finish(), None);
     }
 
-    #[test]
-    fn truncated_stop_needs_a_blank_delimiter() {
-        for suffix in ["", "\n", "\r\n", "\ndata: garbage\n\n"] {
-            let mut observer = StreamObserver::default();
-            let event = format!("data: {{\"type\":\"message_stop\"}}{suffix}");
-            assert!(observer.push(event.as_bytes()).is_none());
-            assert_eq!(
-                observer.finish().unwrap().outcome,
-                StreamOutcome::Incomplete
-            );
+    #[rstest::rstest]
+    #[case::stop("data: {\"type\":\"message_stop\"}")]
+    #[case::error("event: error\ndata: {\"type\":\"error\"}")]
+    fn truncated_events_need_a_blank_delimiter(#[case] field: &str) {
+        for suffix in ["", "\n", "\r\n"] {
+            assert_incomplete(&format!("{field}{suffix}"));
         }
+    }
+
+    fn assert_incomplete(wire: &str) {
+        let mut observer = StreamObserver::default();
+        assert_eq!(observer.push(wire.as_bytes()), None);
+        assert_eq!(
+            observer.finish(),
+            Some(Observation {
+                outcome: StreamOutcome::Incomplete,
+                thinking_history: false
+            })
+        );
+        assert_eq!(observer.finish(), None);
     }
 
     #[test]
@@ -217,18 +166,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn teardown_without_terminal_event_reports_incomplete_once() {
-        let mut observer = StreamObserver::default();
-        assert_eq!(observer.push(b"event: message_start\n\ndata: {}\n\n"), None);
-        assert_eq!(
-            observer.finish(),
-            Some(Observation {
-                outcome: StreamOutcome::Incomplete,
-                thinking_history: false,
-            })
-        );
-        assert_eq!(observer.finish(), None);
+    #[rstest::rstest]
+    #[case::start("event: message_start\n\ndata: {}\n\n")]
+    #[case::missing_data("event: message_stop\n\n")]
+    #[case::extra_data("data: {\"type\":\"message_stop\"}\ndata: garbage\n\n")]
+    fn incomplete_payloads_at_teardown(#[case] wire: &str) {
+        assert_incomplete(wire);
     }
 
     #[test]
@@ -241,19 +184,6 @@ mod tests {
             observer.push(b"\n\ndata: {\"type\":\"message_stop\"}\n\n"),
             Some(Observation {
                 outcome: StreamOutcome::Complete,
-                thinking_history: false,
-            })
-        );
-    }
-
-    #[test]
-    fn message_stop_event_name_without_data_is_not_completion() {
-        let mut observer = StreamObserver::default();
-        assert_eq!(observer.push(b"event: message_stop\n\n"), None);
-        assert_eq!(
-            observer.finish(),
-            Some(Observation {
-                outcome: StreamOutcome::Incomplete,
                 thinking_history: false,
             })
         );

@@ -1,43 +1,80 @@
-# Abstract one downstream request. Collapse all later attempts to "second"
-# and the clock to the two sides of the 300-second deadline.
+# One Messages POST. Only thinking rejections (including a Lua overlap),
+# unrelated permanent invalid input and successful replies are in scope.
+# Each decision samples whole Unix seconds independently. "before" is a
+# backwards jump before request start, "late" is elapsed >= 300 seconds.
 action Init:
-    phase = "waiting"
     attempt = 1
-    in_budget = True
-    result = ""
-
-atomic action Deadline:
-    require phase != "done"
-    in_budget = False
+    phase = "receive"
+    released = False
+    response = ""
+    clock = ""
+    marked = False
+    retry = False
+    expired_in_backoff = False
 
 atomic action Release:
-    require phase == "waiting"
-    phase = "streaming"
+    require phase == "receive" and not released
+    released = True
 
-atomic action Response:
-    require phase != "done"
-    outcome = oneof ["thinking", "invalid", "success"]
-    if outcome == "thinking" and phase == "waiting" and in_budget and attempt == 1:
-        attempt += 1
+atomic action Receive:
+    require phase == "receive"
+    if released:
+        response = oneof ["late_error", "success"]
+    else:
+        response = oneof ["http", "overlap", "held_sse", "wrapped", "invalid", "success"]
+    phase = "wasm"
+
+atomic action Wasm:
+    require phase == "wasm"
+    clock = oneof ["before", "eligible", "late", "missing"]
+    thinking = response not in ["invalid", "success"]
+    marked = response in ["http", "overlap"]
+    retry = thinking and not released and attempt == 1 and clock == "eligible"
+    phase = "lua"
+
+atomic action Lua:
+    require phase == "lua"
+    if not marked and response == "overlap":
+        retry = True
+    if retry:
+        phase = "backoff"
     else:
         phase = "done"
-        result = outcome
+
+atomic action Backoff:
+    require phase == "backoff"
+    expired_in_backoff = oneof [True, False]
+    phase = "scheduled"
+
+atomic action StartAttempt:
+    require phase == "scheduled"
+    attempt += 1
+    retry = False
+    marked = False
+    phase = "receive"
 
 atomic action Finish:
     require phase == "done"
     pass
 
-transition assertion NoReplayAfterRelease(before, after):
-    return before.phase == "waiting" or before.attempt == after.attempt
+# Check the router's input independently of which filter requested replay.
+always assertion RespectDeadline:
+    return not retry or clock == "eligible"
 
-transition assertion RespectDeadline(before, after):
-    return before.in_budget or before.attempt == after.attempt
+always assertion NoReplayAfterRelease:
+    return not released or (not retry and phase not in ["backoff", "scheduled"])
+
+always assertion PreservePermanentErrors:
+    return not retry or response in ["http", "overlap", "held_sse", "wrapped"]
 
 always assertion Bounded:
     return attempt <= 2
 
 exists assertion CanRecover:
-    return attempt == 2 and result == "success"
+    return attempt == 2 and phase == "done" and response == "success"
 
 exists assertion CanPassPersistentError:
-    return attempt == 2 and result == "thinking"
+    return attempt == 2 and phase == "done" and response == "overlap"
+
+exists assertion CanStartAfterDeadline:
+    return attempt == 2 and expired_in_backoff

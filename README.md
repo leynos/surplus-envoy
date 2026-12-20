@@ -133,18 +133,29 @@ ______________________________________________________________________
 ### Thinking-mode retries
 
 The guard reads the error envelope without changing the request or inventing
-reasoning. Only the first attempt of a Messages POST, within 300 seconds of
-request start, can trigger this retry. A second identical rejection passes
-through, including one wrapped in a JSON `200`. Other retry rules still
-share the route budget. A released stream cannot be replayed. A rejection
-can cost one extra upstream request. Local tests cannot measure billing.
+reasoning. Only the first attempt of a Messages POST can trigger this retry.
+The decision uses whole Unix seconds. A missing start time, a clock reading
+before request start or an observed elapsed time of 300 seconds or more
+prevents a rewrite. Clock adjustments can change the observed interval.
+Backoff can take an eligible retry past the decision deadline.
+
+A second identical rejection passes through, including one wrapped in a JSON
+`200`. Other retry rules still share the route budget. Wasm marks a matched
+HTTP rejection with `x-surplus-thinking-checked`. Lua consumes and removes
+that internal header before its broader rules can act on extra fields in the
+same rejection. A released stream cannot be replayed. A rejection can cost
+one extra upstream request. Local tests cannot measure billing.
 
 Look for `thinking_history` in the journal. The phase identifies `http_400`,
 `http_200`, `held_sse` or `released_sse`. A `retry` decision makes the
 response eligible for replay. Join its request ID to the downstream access
 record for the actual attempt count and status. A later `pass` for that ID
 indicates another rejection, even if SSE retained status 200. Warnings omit
-body excerpts. A transport status alone cannot prove a turn completed.
+body excerpts. For a released stream, match the same request ID to
+`stream_outcome`. A terminal `message_stop` indicates completion, an error
+event indicates failure and a stream ending without either is incomplete.
+This measures the observed protocol outcome. It cannot confirm delivery to
+the client or provider billing.
 
 ______________________________________________________________________
 
@@ -193,9 +204,32 @@ cp tests/Thinking.fizz "$scratch/"
 (cd "$scratch" && fizz Thinking.fizz)
 ```
 
-The model checks the attempt bound, deadline and release boundary, and
-requires both successful recovery and persistent rejection to be reachable.
-The Envoy tests cover wire framing and filter order separately.
+### What the model checks
+
+The model follows one Messages request through Wasm classification, the
+legacy Lua rules, backoff and the start of another attempt. The attempt
+counter can reach three if a retry rule breaks. The model samples the
+observed clock independently at each decision, including missing and
+backwards readings. It makes no claim about physical elapsed time or
+eventual delivery. It assumes correct event classification and an accurate
+release signal from Envoy. The wire tests exercise those boundaries
+separately. Unrelated retryable failures are outside the two-attempt bound.
+
+With the default limits of 100 actions and two concurrent actions,
+FizzBee 0.5.4 explored 288 nodes and 242 unique states. All four invariants
+held. The three reachability checks found successful recovery, a persistent
+overlapping rejection and an attempt starting after expiry during backoff.
+
+The following independent changes to scratch copies each produced the
+expected counterexample.
+
+| Change | Violated invariant |
+| --- | --- |
+| Remove the release check in Wasm | `NoReplayAfterRelease` |
+| Allow a decision on attempt two | `Bounded` |
+| Ignore the Lua marker on an eligible second overlap | `Bounded` |
+| Remove the clock check in Wasm | `RespectDeadline` |
+| Retry unrelated invalid input | `PreservePermanentErrors` |
 
 ## Licence
 

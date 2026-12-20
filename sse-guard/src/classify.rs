@@ -67,15 +67,8 @@ pub enum Verdict {
 /// chunks waits for the rest of the line instead of being misread.
 #[must_use]
 pub fn classify(prefix: &[u8]) -> Verdict {
-    let mut rest = prefix;
-    while let Some(end) = rest.iter().position(|&b| b == b'\n') {
-        let line = &rest[..end];
-        rest = &rest[end + 1..];
-        if line.starts_with(b"data:") {
-            return classify_first_data(line);
-        }
-        // Blank lines, `: heartbeat` comments and fields such as
-        // `event: error` come before the data that decides the stream.
+    if let Some(line) = first_data_line(prefix) {
+        return FirstEvent(&line[b"data:".len()..]).classify();
     }
     if prefix.len() >= MAX_HELD_BYTES {
         Verdict::Pass
@@ -94,33 +87,46 @@ pub fn first_data_line(prefix: &[u8]) -> Option<&[u8]> {
         .find(|line| line.starts_with(b"data:"))
 }
 
-/// Classify the first `data:` line of a stream.
-fn classify_first_data(line: &[u8]) -> Verdict {
-    let body = &line[b"data:".len()..];
-    // Output may itself quote an error, including its type and diagnostic.
-    // A real stream start commits the response before any retry rule runs.
-    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body)
-        && matches!(value["type"].as_str(), Some("message_start" | "ping"))
-    {
-        return Verdict::Pass;
+/// A complete SSE data field. Some older sellers send plain text here.
+struct FirstEvent<'a>(&'a [u8]);
+
+impl FirstEvent<'_> {
+    fn classify(&self) -> Verdict {
+        // A stream start can itself quote a rejection. Inspect the envelope
+        // before falling back to the older string-based seller diagnostics.
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(self.0) {
+            match value["type"].as_str() {
+                Some("message_start" | "ping") => return Verdict::Pass,
+                Some("error") if crate::thinking::thinking_envelope(&value) => {
+                    return Verdict::ThinkingHistory;
+                }
+                _ => {}
+            }
+        }
+        self.classify_legacy()
     }
-    if crate::thinking::thinking_error(body) {
-        Verdict::ThinkingHistory
-    } else if contains(line, NO_SELLERS) {
-        Verdict::NoSellers
-    } else if REJECTED_CONTENT.iter().all(|text| contains(line, text)) {
-        Verdict::RejectedContent
-    } else if REJECTED_WITHOUT_REASON
-        .iter()
-        .all(|text| contains(line, text))
-    {
-        Verdict::RejectedWithoutReason
-    } else if is_error_event(line) {
-        Verdict::OtherError
-    } else if has_type(line, b"message_start") || has_type(line, b"ping") {
-        Verdict::Pass
-    } else {
-        Verdict::Unrecognised
+
+    fn contains(&self, marker: &[u8]) -> bool {
+        self.0.windows(marker.len()).any(|window| window == marker)
+    }
+
+    fn classify_legacy(&self) -> Verdict {
+        if self.contains(NO_SELLERS) {
+            Verdict::NoSellers
+        } else if REJECTED_CONTENT.iter().all(|text| self.contains(text)) {
+            Verdict::RejectedContent
+        } else if REJECTED_WITHOUT_REASON
+            .iter()
+            .all(|text| self.contains(text))
+        {
+            Verdict::RejectedWithoutReason
+        } else if is_error_event(self.0) {
+            Verdict::OtherError
+        } else if has_type(self.0, b"message_start") || has_type(self.0, b"ping") {
+            Verdict::Pass
+        } else {
+            Verdict::Unrecognised
+        }
     }
 }
 
@@ -193,7 +199,7 @@ pub fn is_error_event(chunk: &[u8]) -> bool {
 fn has_type(chunk: &[u8], name: &[u8]) -> bool {
     const KEY: &[u8] = b"\"type\"";
     let mut rest = chunk;
-    while let Some(at) = find(rest, KEY) {
+    while let Some(at) = rest.windows(KEY.len()).position(|window| window == KEY) {
         rest = &rest[at + KEY.len()..];
         let value = rest.trim_ascii_start();
         let Some(value) = value.strip_prefix(b":") else {
@@ -209,18 +215,6 @@ fn has_type(chunk: &[u8], name: &[u8]) -> bool {
         }
     }
     false
-}
-
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
 }
 
 #[cfg(test)]

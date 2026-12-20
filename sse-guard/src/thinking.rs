@@ -16,6 +16,10 @@ pub fn thinking_error(body: &[u8]) -> bool {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return false;
     };
+    thinking_envelope(&value)
+}
+
+pub(crate) fn thinking_envelope(value: &serde_json::Value) -> bool {
     let error = &value["error"];
     value["type"] == "error"
         && error["type"] == "invalid_request_error"

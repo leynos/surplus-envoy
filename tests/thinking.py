@@ -40,6 +40,17 @@ scenarios:
     {%- if sc is ending_with("once") and n > 1 -%}ok{%- else -%}{{ sc }}{%- endif -%}
 stream: { enabled: true, frame_format: raw }
 """
+SCENARIOS = (
+    ("ok", False, 200, 1),
+    ("once", False, 200, 2),
+    ("once", True, 200, 2),
+    ("always", False, 400, 2),
+    ("always", True, 200, 2),
+    ("invalid", False, 400, 1),
+    ("wrapped", False, 200, 2),
+    ("legacy-once", False, 200, 2),
+    ("late", True, 200, 1),
+)
 
 
 def fixtures(folder):
@@ -95,92 +106,112 @@ def config(folder, listener, seller):
     )
 
 
-def exercise(proxy, seller):
-    for scenario, stream, status, count in [
-        ("ok", False, 200, 1),
-        ("once", False, 200, 2),
-        ("once", True, 200, 2),
-        ("always", False, 400, 2),
-        ("always", True, 200, 2),
-        ("invalid", False, 400, 1),
-        ("wrapped", False, 200, 2),
-        ("legacy-once", False, 200, 2),
-        ("late", True, 200, 1),
-    ]:
-        body = {
-            "model": "synthetic",
-            "max_tokens": 4096,
-            "stream": stream,
-            "thinking": {"type": "enabled", "budget_tokens": 1024},
-            "tools": [{"name": "lookup", "input_schema": {"type": "object"}}],
-            "messages": [
-                {"role": "user", "content": "Lookup"},
-                {
-                    "role": "assistant",
-                    "content": [
-                        {
-                            "type": "tool_use",
-                            "id": "tool_1",
-                            "name": "lookup",
-                            "input": {},
-                        },
-                    ],
-                },
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": "tool_1",
-                            "content": "42",
-                        },
-                    ],
-                },
-            ],
-        }
-        client = http.client.HTTPConnection("127.0.0.1", proxy, timeout=10)
+def conversation(stream):
+    return {
+        "model": "synthetic",
+        "max_tokens": 4096,
+        "stream": stream,
+        "thinking": {"type": "enabled", "budget_tokens": 1024},
+        "tools": [{"name": "lookup", "input_schema": {"type": "object"}}],
+        "messages": [
+            {"role": "user", "content": "Lookup"},
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "tool_1",
+                        "name": "lookup",
+                        "input": {},
+                    },
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tool_1",
+                        "content": "42",
+                    },
+                ],
+            },
+        ],
+    }
+
+
+def scenario_header(scenario, stream):
+    if stream and scenario != "late":
+        return "stream-" + scenario
+    return scenario
+
+
+def send_request(proxy, scenario, stream, body):
+    client = http.client.HTTPConnection("127.0.0.1", proxy, timeout=10)
+    try:
         client.request(
             "POST",
             "/v1/messages?beta=true",
             json.dumps(body),
             {
                 "content-type": "application/json",
-                "x-scenario": "stream-" + scenario
-                if stream and scenario != "late"
-                else scenario,
+                "x-scenario": scenario_header(scenario, stream),
                 "x-envoy-attempt-count": "99",
             },
         )
         response = client.getresponse()
-        data = response.read()
+        return response, response.read()
+    finally:
         client.close()
-        monitor = http.client.HTTPConnection("127.0.0.1", seller, timeout=5)
+
+
+def recorded_requests(seller):
+    monitor = http.client.HTTPConnection("127.0.0.1", seller, timeout=5)
+    try:
         monitor.request("GET", "/seen?clear=1")
         seen = json.load(monitor.getresponse())
+    finally:
         monitor.close()
-        if isinstance(seen, dict):
-            seen = next(v for v in seen.values() if isinstance(v, list))
+    if isinstance(seen, dict):
+        return next(v for v in seen.values() if isinstance(v, list))
+    return seen
+
+
+def assert_upstream_requests(seen, body, count):
+    assert [r["headers"]["x-envoy-attempt-count"] for r in seen] == [
+        str(i + 1) for i in range(count)
+    ]
+    assert all(r["message"] == body and not r["truncated"] for r in seen)
+
+
+def assert_response(scenario, stream, response, data):
+    if not stream and scenario in ("always", "invalid", "wrapped"):
+        expected = (
+            ERROR.replace("thinking mode", "wrong mode")
+            if scenario == "invalid"
+            else ERROR
+        )
+        assert json.loads(data) == json.loads(expected)
+    if stream:
+        assert response.headers.get_content_type() == "text/event-stream"
+        assert data.count(b"event: message_stop") == int(scenario == "once")
+    assert data.count(b"msg_test") == int(
+        scenario in ("ok", "once", "late", "legacy-once")
+    )
+    assert data.count(b"private-marker") == int(
+        scenario in ("always", "invalid", "late", "wrapped")
+    )
+
+
+def exercise(proxy, seller):
+    for scenario, stream, status, count in SCENARIOS:
+        body = conversation(stream)
+        response, data = send_request(proxy, scenario, stream, body)
+        seen = recorded_requests(seller)
         print(scenario, stream, response.status, len(seen), flush=True)
         assert (response.status, len(seen)) == (status, count)
-        assert [r["headers"]["x-envoy-attempt-count"] for r in seen] == [
-            str(i + 1) for i in range(count)
-        ]
-        assert all(r["message"] == body and not r["truncated"] for r in seen)
-        if not stream and scenario in ("always", "invalid", "wrapped"):
-            assert json.loads(data) == json.loads(
-                ERROR.replace("thinking mode", "wrong mode")
-                if scenario == "invalid"
-                else ERROR
-            )
-        if stream:
-            assert response.headers.get_content_type() == "text/event-stream"
-            assert data.count(b"event: message_stop") == int(scenario == "once")
-        assert data.count(b"msg_test") == int(
-            scenario in ("ok", "once", "late", "legacy-once")
-        )
-        assert data.count(b"private-marker") == int(
-            scenario in ("always", "invalid", "late", "wrapped")
-        )
+        assert_upstream_requests(seen, body, count)
+        assert_response(scenario, stream, response, data)
 
 
 def port():
@@ -189,13 +220,8 @@ def port():
         return sock.getsockname()[1]
 
 
-def main(folder):
-    proxy, seller = port(), port()
-    fixtures(folder)
-    config(folder, proxy, seller)
-    for path in (folder / "envoy.yaml", folder / "sse_guard.wasm"):
-        path.chmod(0o644)
-    mock = subprocess.Popen(
+def start_mock(folder, seller):
+    return subprocess.Popen(
         [
             "vidaimock",
             "--host",
@@ -208,68 +234,96 @@ def main(folder):
         ],
         stdout=subprocess.DEVNULL,
     )
+
+
+def start_proxy(folder):
+    return subprocess.check_output(
+        [
+            "podman",
+            "run",
+            "-d",
+            "--network",
+            "host",
+            "-v",
+            f"{folder}/envoy.yaml:/etc/envoy/envoy.yaml:ro,Z",
+            "-v",
+            f"{folder}/sse_guard.wasm:/etc/envoy/sse_guard.wasm:ro,Z",
+            "docker.io/envoyproxy/envoy:v1.39.6",
+            "-c",
+            "/etc/envoy/envoy.yaml",
+            "--concurrency",
+            "1",
+        ],
+        text=True,
+    ).strip()
+
+
+def wait_for_service(service):
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", service), timeout=1).close()
+            return
+        except OSError:
+            time.sleep(0.1)
+    raise RuntimeError(f"test listener unavailable {service}")
+
+
+def expected_decisions():
+    return {
+        (b"http_400", b"retry"): 2,
+        (b"http_400", b"pass"): 1,
+        (b"held_sse", b"retry"): 2,
+        (b"held_sse", b"pass"): 1,
+        (b"http_200", b"retry"): 1,
+        (b"http_200", b"pass"): 1,
+        (b"released_sse", b"pass"): 1,
+    }
+
+
+def assert_diagnostics(container):
+    logs = subprocess.check_output(
+        ["podman", "logs", container], stderr=subprocess.STDOUT
+    )
+    assert b"private-marker" not in logs
+    assert b"reasoning_content" not in logs
+    assert b"Surplus stream failed after release" not in logs
+    pattern = rb"thinking_history phase=(\w+) decision=(\w+) request_id=([0-9a-f-]{36})"
+    decisions = re.findall(pattern, logs)
+    assert Counter((phase, decision) for phase, decision, _ in decisions) == (
+        expected_decisions()
+    )
+    assert len({key for _, _, key in decisions}) == 6
+
+
+def stop_services(container, mock):
+    try:
+        if container:
+            subprocess.run(
+                ["podman", "rm", "-f", container],
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+    finally:
+        mock.terminate()
+        mock.wait(timeout=10)
+
+
+def main(folder):
+    proxy, seller = port(), port()
+    fixtures(folder)
+    config(folder, proxy, seller)
+    for path in (folder / "envoy.yaml", folder / "sse_guard.wasm"):
+        path.chmod(0o644)
+    mock = start_mock(folder, seller)
     container = None
     try:
-        container = subprocess.check_output(
-            [
-                "podman",
-                "run",
-                "-d",
-                "--network",
-                "host",
-                "-v",
-                f"{folder}/envoy.yaml:/etc/envoy/envoy.yaml:ro,Z",
-                "-v",
-                f"{folder}/sse_guard.wasm:/etc/envoy/sse_guard.wasm:ro,Z",
-                "docker.io/envoyproxy/envoy:v1.39.6",
-                "-c",
-                "/etc/envoy/envoy.yaml",
-                "--concurrency",
-                "1",
-            ],
-            text=True,
-        ).strip()
+        container = start_proxy(folder)
         for service in (seller, proxy):
-            for _ in range(100):
-                try:
-                    socket.create_connection(("127.0.0.1", service), timeout=1).close()
-                    break
-                except OSError:
-                    time.sleep(0.1)
-            else:
-                raise RuntimeError(f"test listener unavailable {service}")
+            wait_for_service(service)
         exercise(proxy, seller)
-        logs = subprocess.check_output(
-            ["podman", "logs", container], stderr=subprocess.STDOUT
-        )
-        assert b"private-marker" not in logs
-        assert b"reasoning_content" not in logs
-        assert b"Surplus stream failed after release" not in logs
-        decisions = re.findall(
-            rb"thinking_history phase=(\w+) decision=(\w+) request_id=([0-9a-f-]{36})",
-            logs,
-        )
-        assert Counter((phase, decision) for phase, decision, _ in decisions) == {
-            (b"http_400", b"retry"): 2,
-            (b"http_400", b"pass"): 1,
-            (b"held_sse", b"retry"): 2,
-            (b"held_sse", b"pass"): 1,
-            (b"http_200", b"retry"): 1,
-            (b"http_200", b"pass"): 1,
-            (b"released_sse", b"pass"): 1,
-        }
-        assert len({key for _, _, key in decisions}) == 6
+        assert_diagnostics(container)
     finally:
-        try:
-            if container:
-                subprocess.run(
-                    ["podman", "rm", "-f", container],
-                    check=True,
-                    stdout=subprocess.DEVNULL,
-                )
-        finally:
-            mock.terminate()
-            mock.wait(timeout=10)
+        stop_services(container, mock)
 
 
 if __name__ == "__main__":

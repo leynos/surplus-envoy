@@ -67,6 +67,20 @@ mod filter {
         ReleasedStream,
     }
 
+    impl Phase {
+        /// Select the response parser before any body bytes are released.
+        fn from_headers(status: Option<&str>, content_type: &str, messages: bool) -> Self {
+            match status {
+                Some("400") if messages => Self::BadRequest,
+                Some("200") if content_type.starts_with("text/event-stream") => Self::HeldStream,
+                Some("200") if messages && content_type.starts_with("application/json") => {
+                    Self::Json
+                }
+                _ => Self::Pass,
+            }
+        }
+    }
+
     #[derive(Default)]
     struct Guard {
         started_at: Option<u64>,
@@ -164,121 +178,32 @@ mod filter {
             }
         }
 
-        fn on_json_body(&mut self, body_size: usize, end_of_stream: bool) -> Action {
-            let prefix = self
-                .get_http_response_body(0, body_size.min(MAX_HELD_BYTES))
-                .unwrap_or_default();
-            match classify_json(&prefix, end_of_stream) {
-                JsonVerdict::NeedMore => {
-                    if within_budget(self.held_since, self.now(), MAX_HOLD_SECS) {
-                        Action::Pause
-                    } else {
-                        warn("releasing Surplus JSON reply held too long without a decision");
-                        self.release()
-                    }
-                }
-                JsonVerdict::NotAMessage if thinking_error(&prefix) => {
-                    self.thinking();
-                    self.release()
-                }
-                JsonVerdict::NotAMessage => {
-                    self.retry_not_a_message();
-                    self.release()
-                }
-                JsonVerdict::Pass => self.release(),
+        fn on_released_stream(&mut self, size: usize) -> Action {
+            if !self.logged_late_error && size > 0 {
+                let chunk = self
+                    .get_http_response_body(0, size.min(MAX_HELD_BYTES))
+                    .unwrap_or_default();
+                self.log_late_error(&chunk);
             }
-        }
-    }
-
-    fn warn(message: &str) {
-        // Logging must never fail the request.
-        let _ = hostcalls::log(LogLevel::Warn, message);
-    }
-
-    impl Context for Guard {}
-
-    impl HttpContext for Guard {
-        fn on_http_request_headers(&mut self, _: usize, _: bool) -> Action {
-            // `request.time` is when the downstream request began, so it is
-            // the same on every attempt: a little-endian i64 of Unix nanos.
-            self.started_at = self
-                .get_property(vec!["request", "time"])
-                .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
-                .and_then(|nanos| u64::try_from(i64::from_le_bytes(nanos)).ok())
-                .map(|nanos| nanos / 1_000_000_000);
-            self.attempt = self.get_http_request_header("x-envoy-attempt-count");
-            self.request_id = self
-                .get_http_request_header("x-request-id")
-                .filter(|id| valid_id(id));
-            self.messages_request = self.get_http_request_header(":method").as_deref()
-                == Some("POST")
-                && self
-                    .get_http_request_header(":path")
-                    .is_some_and(|path| is_messages_path(&path));
             Action::Continue
         }
 
-        fn on_http_response_headers(&mut self, _: usize, end_of_stream: bool) -> Action {
-            let status = self.get_http_response_header(":status");
-            let is_ok = status.as_deref() == Some("200");
-            let content_type = self.get_http_response_header("content-type");
-            let is_stream = is_ok
-                && content_type
-                    .as_deref()
-                    .is_some_and(|value| value.starts_with("text/event-stream"));
-            let is_json_reply = is_ok
-                && self.messages_request
-                && content_type
-                    .as_deref()
-                    .is_some_and(|value| value.starts_with("application/json"));
-            if is_json_reply && end_of_stream {
-                // An empty body is not a Message either.
-                self.retry_not_a_message();
-                return Action::Continue;
-            }
-            if end_of_stream {
-                return Action::Continue;
-            }
-            self.phase = if is_stream {
-                Phase::HeldStream
-            } else if is_json_reply {
-                Phase::Json
-            } else if self.messages_request && status.as_deref() == Some("400") {
-                Phase::BadRequest
+        fn wait_for_prefix(&mut self) -> Action {
+            if within_budget(self.held_since, self.now(), MAX_HOLD_SECS) {
+                Action::Pause
             } else {
-                return Action::Continue;
-            };
-            self.held_since = Some(self.now());
-            Action::Pause
+                warn("releasing Surplus response held too long without a decision");
+                self.release()
+            }
         }
 
-        fn on_http_response_body(&mut self, body_size: usize, end_of_stream: bool) -> Action {
-            match self.phase {
-                Phase::Pass => return Action::Continue,
-                Phase::ReleasedStream => {
-                    if !self.logged_late_error && body_size > 0 {
-                        let chunk = self
-                            .get_http_response_body(0, body_size.min(MAX_HELD_BYTES))
-                            .unwrap_or_default();
-                        self.log_late_error(&chunk);
-                    }
-                    return Action::Continue;
-                }
-                Phase::BadRequest => return self.on_bad_request(body_size, end_of_stream),
-                Phase::Json => return self.on_json_body(body_size, end_of_stream),
-                Phase::HeldStream => {}
-            }
+        fn on_held_stream(&mut self, body_size: usize, end_of_stream: bool) -> Action {
             let prefix = self
                 .get_http_response_body(0, body_size.min(MAX_HELD_BYTES))
                 .unwrap_or_default();
             match classify(&prefix) {
                 Verdict::NeedMore if !end_of_stream && body_size < MAX_HELD_BYTES => {
-                    if within_budget(self.held_since, self.now(), MAX_HOLD_SECS) {
-                        Action::Pause
-                    } else {
-                        warn("releasing Surplus stream held too long without an event");
-                        self.release()
-                    }
+                    self.wait_for_prefix()
                 }
                 retryable @ (Verdict::NoSellers
                 | Verdict::RejectedContent
@@ -323,6 +248,82 @@ mod filter {
                     }
                     action
                 }
+            }
+        }
+
+        fn on_json_body(&mut self, body_size: usize, end_of_stream: bool) -> Action {
+            let prefix = self
+                .get_http_response_body(0, body_size.min(MAX_HELD_BYTES))
+                .unwrap_or_default();
+            match classify_json(&prefix, end_of_stream) {
+                JsonVerdict::NeedMore => self.wait_for_prefix(),
+                JsonVerdict::NotAMessage if thinking_error(&prefix) => {
+                    self.thinking();
+                    self.release()
+                }
+                JsonVerdict::NotAMessage => {
+                    self.retry_not_a_message();
+                    self.release()
+                }
+                JsonVerdict::Pass => self.release(),
+            }
+        }
+    }
+
+    fn warn(message: &str) {
+        // Logging must never fail the request.
+        let _ = hostcalls::log(LogLevel::Warn, message);
+    }
+
+    impl Context for Guard {}
+
+    impl HttpContext for Guard {
+        fn on_http_request_headers(&mut self, _: usize, _: bool) -> Action {
+            // `request.time` is when the downstream request began, so it is
+            // the same on every attempt: a little-endian i64 of Unix nanos.
+            self.started_at = self
+                .get_property(vec!["request", "time"])
+                .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
+                .and_then(|nanos| u64::try_from(i64::from_le_bytes(nanos)).ok())
+                .map(|nanos| nanos / 1_000_000_000);
+            self.attempt = self.get_http_request_header("x-envoy-attempt-count");
+            self.request_id = self
+                .get_http_request_header("x-request-id")
+                .filter(|id| valid_id(id));
+            self.messages_request = self.get_http_request_header(":method").as_deref()
+                == Some("POST")
+                && self
+                    .get_http_request_header(":path")
+                    .is_some_and(|path| is_messages_path(&path));
+            Action::Continue
+        }
+
+        fn on_http_response_headers(&mut self, _: usize, end_of_stream: bool) -> Action {
+            let phase = Phase::from_headers(
+                self.get_http_response_header(":status").as_deref(),
+                &self
+                    .get_http_response_header("content-type")
+                    .unwrap_or_default(),
+                self.messages_request,
+            );
+            if phase == Phase::Pass || end_of_stream {
+                if phase == Phase::Json {
+                    self.retry_not_a_message();
+                }
+                return Action::Continue;
+            }
+            self.phase = phase;
+            self.held_since = Some(self.now());
+            Action::Pause
+        }
+
+        fn on_http_response_body(&mut self, body_size: usize, end_of_stream: bool) -> Action {
+            match self.phase {
+                Phase::Pass => Action::Continue,
+                Phase::ReleasedStream => self.on_released_stream(body_size),
+                Phase::BadRequest => self.on_bad_request(body_size, end_of_stream),
+                Phase::Json => self.on_json_body(body_size, end_of_stream),
+                Phase::HeldStream => self.on_held_stream(body_size, end_of_stream),
             }
         }
     }

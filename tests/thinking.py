@@ -12,9 +12,15 @@ import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, TypeAlias
 from uuid import uuid4
 
 import yaml
+
+Record: TypeAlias = dict[str, Any]
+Outcomes: TypeAlias = list[tuple[str, str]]
+Decisions: TypeAlias = list[tuple[str, str, str]]
+Mock: TypeAlias = subprocess.Popen[bytes]
 
 ROOT = Path(__file__).resolve().parents[1]
 ERROR = json.dumps(
@@ -40,6 +46,13 @@ OVERLAP["error"]["detail"] = [
 ]
 OVERLAP_ERROR = json.dumps(OVERLAP)
 ESCAPED = OVERLAP_ERROR.replace("reasoning_content", r"reasoning\u005fcontent")
+DEEP_MESSAGE = (
+    '{"type":"message","content":[{"type":"tool_use","input":{"deep":'
+    + "[" * 160
+    + "0"
+    + "]" * 160
+    + "}}]}"
+)
 NESTED = json.dumps({"detail": {"type": "message"}, **json.loads(ERROR)})
 MALFORMED = json.dumps({"detail": "No available sellers", **json.loads(ERROR)})
 LARGE_ERROR = json.dumps({**OVERLAP, "padding": "x" * 70000})
@@ -72,11 +85,12 @@ class Scenario:
     status: int
     attempts: int
     outcome: str | None = None
-    decisions: tuple = ()
+    decisions: tuple[tuple[str, str], ...] = ()
 
 
 SCENARIOS = (
     Scenario("ok", False, 200, 1),
+    Scenario("deep", False, 200, 1),
     Scenario("once", False, 200, 2, decisions=(("http_400", "retry"),)),
     Scenario(
         "once",
@@ -162,12 +176,14 @@ EXPECTED_BODIES = {
     "overlap": OVERLAP_ERROR,
     "large": LARGE_ERROR,
     "nested": NESTED,
+    "deep": DEEP_MESSAGE,
     "escaped": ESCAPED,
     "encoded": ESCAPED,
 }
 
 
-def fixtures(folder):
+def _fixtures(folder: Path) -> None:
+    """Write the scripted seller scenarios."""
     (folder / "providers").mkdir()
     (folder / "providers/sellers.yaml").write_text(PROVIDER)
     cases = folder / "scenarios/sellers"
@@ -182,6 +198,7 @@ def fixtures(folder):
     (cases / "escaped.body").write_text(ESCAPED)
     (cases / "escaped.status").write_text("400")
     (cases / "encoded.body").write_text(ESCAPED)
+    (cases / "deep.body").write_text(DEEP_MESSAGE)
     (cases / "nested.body").write_text(NESTED)
     (cases / "malformed.sse").write_text(
         f"event: error\ndata: {MALFORMED}\ndata: junk\n\n"
@@ -205,7 +222,8 @@ def fixtures(folder):
     )
 
 
-def fixed_profile(folder, status, response_body):
+def _fixed_profile(folder: Path, status: int, response_body: str) -> None:
+    """Write a fixed seller profile independent of the attempt count."""
     providers = folder / "providers"
     providers.mkdir(parents=True)
     provider = {
@@ -218,7 +236,8 @@ def fixed_profile(folder, status, response_body):
     (providers / "fixed.yaml").write_text(yaml.safe_dump(provider))
 
 
-def endpoint(port):
+def _endpoint(port: int) -> Record:
+    """Describe a loopback cluster endpoint."""
     return {
         "endpoint": {
             "address": {"socket_address": {"address": "127.0.0.1", "port_value": port}}
@@ -226,7 +245,10 @@ def endpoint(port):
     }
 
 
-def config(folder, listener, scripted, fixed_sellers):
+def _config(
+    folder: Path, listener: int, scripted: int, fixed_sellers: tuple[int, int]
+) -> int:
+    """Adapt the production filters for a local test."""
     resources = yaml.safe_load((ROOT / "surplus-envoy.yaml").read_text())[
         "static_resources"
     ]
@@ -248,17 +270,17 @@ def config(folder, listener, scripted, fixed_sellers):
     names = [f["name"] for f in options["http_filters"]]
     assert names.index("envoy.filters.http.lua") < names.index(
         "envoy.filters.http.wasm"
-    )
+    ), "Lua must run after Wasm on responses"
     del cluster["transport_socket"]
     cluster["type"] = "STATIC"
-    cluster["load_assignment"]["endpoints"][0]["lb_endpoints"] = [endpoint(scripted)]
+    cluster["load_assignment"]["endpoints"][0]["lb_endpoints"] = [_endpoint(scripted)]
 
     fixed_cluster = copy.deepcopy(cluster)
     fixed_cluster["name"] = "fixed_sellers"
     fixed_cluster["lb_policy"] = "ROUND_ROBIN"
     fixed_cluster["load_assignment"]["cluster_name"] = "fixed_sellers"
     fixed_cluster["load_assignment"]["endpoints"] = [
-        {"lb_endpoints": [endpoint(port_number) for port_number in fixed_sellers]}
+        {"lb_endpoints": [_endpoint(port_number) for port_number in fixed_sellers]}
     ]
     route = copy.deepcopy(host["routes"][0])
     route["match"]["headers"] = [
@@ -276,7 +298,7 @@ def config(folder, listener, scripted, fixed_sellers):
     route["route"]["retry_policy"]["host_selection_retry_max_attempts"] = 2
     host["routes"].insert(0, route)
     resources["clusters"].append(fixed_cluster)
-    admin = port()
+    admin = _port()
     address = {"socket_address": {"address": "127.0.0.1", "port_value": admin}}
     (folder / "envoy.yaml").write_text(
         json.dumps({"static_resources": resources, "admin": {"address": address}})
@@ -288,7 +310,8 @@ def config(folder, listener, scripted, fixed_sellers):
     return admin
 
 
-def conversation(stream):
+def _conversation(stream: bool) -> Record:
+    """Build an opaque synthetic tool conversation."""
     return {
         "model": "synthetic",
         "max_tokens": 4096,
@@ -327,13 +350,17 @@ def conversation(stream):
     }
 
 
-def scenario_header(scenario, stream):
+def _scenario_header(scenario: str, stream: bool) -> str:
+    """Select the fixture for a request."""
     if stream and scenario in ("once", "always"):
         return "stream-" + scenario
     return scenario
 
 
-def send_request(proxy, scenario, body, profile=None):
+def _send_request(
+    proxy: int, scenario: str, body: Record, profile: str | None = None
+) -> tuple[http.client.HTTPResponse, bytes]:
+    """Send one Messages request through Envoy."""
     client = http.client.HTTPConnection("127.0.0.1", proxy, timeout=10)
     try:
         client.request(
@@ -342,7 +369,7 @@ def send_request(proxy, scenario, body, profile=None):
             json.dumps(body),
             {
                 "content-type": "application/json",
-                "x-scenario": scenario_header(scenario, body["stream"]),
+                "x-scenario": _scenario_header(scenario, body["stream"]),
                 "x-envoy-attempt-count": "99",
                 "x-request-id": str(uuid4()),
                 **({"x-test-profile": profile} if profile else {}),
@@ -354,7 +381,8 @@ def send_request(proxy, scenario, body, profile=None):
         client.close()
 
 
-def recorded_requests(seller):
+def _recorded_requests(seller: int) -> list[Record]:
+    """Read and clear the mock request log."""
     monitor = http.client.HTTPConnection("127.0.0.1", seller, timeout=5)
     try:
         monitor.request("GET", "/seen?clear=1")
@@ -366,32 +394,50 @@ def recorded_requests(seller):
     return seen
 
 
-def assert_upstream_requests(seen, body, count):
+def _assert_upstream_requests(seen: list[Record], body: Record, count: int) -> str:
+    """Check attempt order, replay fidelity and correlation."""
     assert [r["headers"]["x-envoy-attempt-count"] for r in seen] == [
         str(i + 1) for i in range(count)
-    ]
-    assert all(r["message"] == body and not r["truncated"] for r in seen)
+    ], f"expected {count} consecutive upstream attempts, got {len(seen)} requests"
+    assert all(r["message"] == body and not r["truncated"] for r in seen), (
+        "upstream history changed or capture was truncated"
+    )
     thinking, tool = body["messages"][1]["content"]
-    assert thinking["type"] == "thinking"
-    assert thinking["thinking"] == "synthetic-opaque-thinking-payload"
-    assert thinking["signature"] == "synthetic-signature-not-from-a-provider"
-    assert tool["type"] == "tool_use"
+    assert thinking["type"] == "thinking", "thinking block missing before tool use"
+    assert thinking["thinking"] == "synthetic-opaque-thinking-payload", (
+        "opaque thinking payload changed"
+    )
+    assert thinking["signature"] == "synthetic-signature-not-from-a-provider", (
+        "synthetic signature changed"
+    )
+    assert tool["type"] == "tool_use", "tool use missing after thinking block"
     request_ids = {r["headers"]["x-request-id"] for r in seen}
-    assert len(request_ids) == 1
+    assert len(request_ids) == 1, f"expected one request ID, got {len(request_ids)}"
     return request_ids.pop()
 
 
-def assert_response(scenario, stream, response, data):
-    assert response.getheader("x-surplus-thinking-checked") is None
+def _assert_response(
+    scenario: str, stream: bool, response: http.client.HTTPResponse, data: bytes
+) -> None:
+    """Check downstream status metadata and event counts."""
+    assert response.getheader("x-surplus-thinking-checked") is None, (
+        "internal overlap marker leaked downstream"
+    )
     if not stream and scenario in EXPECTED_BODIES:
-        assert json.loads(data) == json.loads(EXPECTED_BODIES[scenario])
+        assert json.loads(data) == json.loads(EXPECTED_BODIES[scenario]), (
+            f"{scenario}: buffered response changed"
+        )
     if stream:
-        assert response.headers.get_content_type() == "text/event-stream"
-        assert data.count(b"event: message_stop") == int(scenario == "once")
+        assert response.headers.get_content_type() == "text/event-stream", (
+            f"{scenario}: expected an SSE response"
+        )
+        assert data.count(b"event: message_stop") == int(scenario == "once"), (
+            f"{scenario}: unexpected terminal event count"
+        )
     assert data.count(b"msg_test") == int(
         scenario
         in ("ok", "once", "late", "legacy-once", "generic-once", "incomplete-once")
-    )
+    ), f"{scenario}: unexpected synthetic message count"
     assert data.count(b"private-marker") == int(
         scenario
         in (
@@ -406,20 +452,41 @@ def assert_response(scenario, stream, response, data):
             "nested",
             "malformed",
         )
-    )
+    ), f"{scenario}: unexpected rejection count"
 
 
-def exercise(proxy, seller):
+def exercise(proxy: int, seller: int) -> tuple[Outcomes, Decisions]:
+    """Run all scripted cases and collect expected diagnostics.
+
+    Parameters
+    ----------
+    proxy : int
+        Loopback proxy port.
+    seller : int
+        VidaiMock listener port.
+
+    Returns
+    -------
+    tuple[Outcomes, Decisions]
+        Expected stream outcomes and retry decisions.
+
+    Raises
+    ------
+    AssertionError
+        The observed status or request count differs from the script.
+    """
     outcomes = []
     decisions = []
     for scenario in SCENARIOS:
-        body = conversation(scenario.stream)
-        response, data = send_request(proxy, scenario.name, body)
-        seen = recorded_requests(seller)
+        body = _conversation(scenario.stream)
+        response, data = _send_request(proxy, scenario.name, body)
+        seen = _recorded_requests(seller)
         print(scenario.name, scenario.stream, response.status, len(seen), flush=True)
-        assert (response.status, len(seen)) == (scenario.status, scenario.attempts)
-        observed_id = assert_upstream_requests(seen, body, scenario.attempts)
-        assert_response(scenario.name, scenario.stream, response, data)
+        assert (response.status, len(seen)) == (scenario.status, scenario.attempts), (
+            f"{scenario.name}: expected {(scenario.status, scenario.attempts)}, got {(response.status, len(seen))}"
+        )
+        observed_id = _assert_upstream_requests(seen, body, scenario.attempts)
+        _assert_response(scenario.name, scenario.stream, response, data)
         decisions.extend(
             (phase, decision, observed_id) for phase, decision in scenario.decisions
         )
@@ -428,7 +495,8 @@ def exercise(proxy, seller):
     return outcomes, decisions
 
 
-def check_fixed_seller(seller, body, status):
+def _check_fixed_seller(seller: int, body: Record, status: int) -> bytes:
+    """Verify a seller directly before testing proxy routing."""
     request_id = str(uuid4())
     client = http.client.HTTPConnection("127.0.0.1", seller, timeout=5)
     try:
@@ -442,50 +510,66 @@ def check_fixed_seller(seller, body, status):
         data = response.read()
     finally:
         client.close()
-    seen = recorded_requests(seller)
-    assert response.status == status
-    assert response.getheader("x-surplus-thinking-checked") is None
-    assert len(seen) == 1
-    assert seen[0]["message"] == body
-    assert seen[0]["headers"]["x-request-id"] == request_id
+    seen = _recorded_requests(seller)
+    assert response.status == status, (
+        f"expected seller status {status}, got {response.status}"
+    )
+    assert response.getheader("x-surplus-thinking-checked") is None, (
+        "fixed seller returned an internal marker"
+    )
+    assert len(seen) == 1, f"expected one direct request, got {len(seen)}"
+    assert seen[0]["message"] == body, "fixed seller received different history"
+    assert seen[0]["headers"]["x-request-id"] == request_id, "direct request ID changed"
     return data
 
 
-def route_fixed_request(proxy, body):
-    response, data = send_request(proxy, "fixed", body, profile="fixed-sellers")
-    assert response.status == 200
-    assert response.getheader("x-surplus-thinking-checked") is None
-    assert json.loads(data) == json.loads(ACCEPT_BODY)
-
-
-def independent_seller_check(proxy, accepting, rejecting):
-    body = conversation(False)
-    assert json.loads(check_fixed_seller(accepting, body, 200)) == json.loads(
-        ACCEPT_BODY
+def _route_fixed_request(proxy: int, body: Record) -> None:
+    """Check that the fixed route delivers the accepting response."""
+    response, data = _send_request(proxy, "fixed", body, profile="fixed-sellers")
+    assert response.status == 200, f"fixed route expected 200, got {response.status}"
+    assert response.getheader("x-surplus-thinking-checked") is None, (
+        "fixed route leaked the internal marker"
     )
-    assert json.loads(check_fixed_seller(rejecting, body, 400)) == json.loads(ERROR)
+    assert json.loads(data) == json.loads(ACCEPT_BODY), (
+        "fixed route changed accepted response"
+    )
+
+
+def _independent_seller_check(proxy: int, accepting: int, rejecting: int) -> str:
+    """Verify one unchanged replay between independent sellers."""
+    body = _conversation(False)
+    assert json.loads(_check_fixed_seller(accepting, body, 200)) == json.loads(
+        ACCEPT_BODY
+    ), "accepting seller changed its fixed reply"
+    assert json.loads(_check_fixed_seller(rejecting, body, 400)) == json.loads(ERROR), (
+        "rejecting seller changed its fixed reply"
+    )
 
     # Round robin may start at either endpoint. A direct success must use
     # exactly one attempt and leave the rejecting seller next in rotation.
-    route_fixed_request(proxy, body)
-    rejected = recorded_requests(rejecting)
-    accepted = recorded_requests(accepting)
+    _route_fixed_request(proxy, body)
+    rejected = _recorded_requests(rejecting)
+    accepted = _recorded_requests(accepting)
     if not rejected:
-        assert_upstream_requests(accepted, body, 1)
-        route_fixed_request(proxy, body)
-        rejected = recorded_requests(rejecting)
-        accepted = recorded_requests(accepting)
-    assert len(rejected) == len(accepted) == 1
-    return assert_upstream_requests(rejected + accepted, body, 2)
+        _assert_upstream_requests(accepted, body, 1)
+        _route_fixed_request(proxy, body)
+        rejected = _recorded_requests(rejecting)
+        accepted = _recorded_requests(accepting)
+    assert len(rejected) == len(accepted) == 1, (
+        f"expected one request per seller, got {len(rejected)} rejected and {len(accepted)} accepted"
+    )
+    return _assert_upstream_requests(rejected + accepted, body, 2)
 
 
-def port():
+def _port() -> int:
+    """Choose a free loopback port."""
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
 
 
-def start_mock(folder, seller):
+def _start_mock(folder: Path, seller: int) -> Mock:
+    """Launch a synthetic seller with request capture."""
     return subprocess.Popen(
         [
             "vidaimock",
@@ -501,7 +585,8 @@ def start_mock(folder, seller):
     )
 
 
-def start_proxy(folder):
+def _start_proxy(folder: Path) -> str:
+    """Start the test Envoy container."""
     return subprocess.check_output(
         [
             "podman",
@@ -523,7 +608,8 @@ def start_proxy(folder):
     ).strip()
 
 
-def wait_for_service(service):
+def _wait_for_service(service: int) -> None:
+    """Wait for a loopback listener to accept a connection."""
     for _ in range(100):
         try:
             socket.create_connection(("127.0.0.1", service), timeout=1).close()
@@ -533,32 +619,48 @@ def wait_for_service(service):
     raise RuntimeError(f"test listener unavailable {service}")
 
 
-def assert_diagnostics(container, outcomes, decisions):
+def _assert_diagnostics(
+    container: str, outcomes: Outcomes, decisions: Decisions
+) -> None:
+    """Verify redaction and correlate logs with observed attempts."""
     logs = subprocess.check_output(
         ["podman", "logs", container], stderr=subprocess.STDOUT
     )
-    assert b"synthetic-opaque-thinking-payload" not in logs
-    assert b"synthetic-signature-not-from-a-provider" not in logs
-    assert b"private-marker" not in logs
-    assert b"reasoning_content" not in logs
-    assert b"Surplus stream failed after release" not in logs
+    assert b"synthetic-opaque-thinking-payload" not in logs, (
+        "thinking payload leaked into logs"
+    )
+    assert b"synthetic-signature-not-from-a-provider" not in logs, (
+        "signature leaked into logs"
+    )
+    assert b"private-marker" not in logs, "private marker leaked into logs"
+    assert b"reasoning_content" not in logs, "reasoning field leaked into logs"
+    assert b"Surplus stream failed after release" not in logs, (
+        "misleading released stream warning"
+    )
     pattern = rb"thinking_history phase=(\w+) decision=(\w+) request_id=([0-9a-f-]{36})"
     logged_decisions = re.findall(pattern, logs)
     expected_decisions = [
         (phase.encode(), decision.encode(), request_id.encode())
         for phase, decision, request_id in decisions
     ]
-    assert Counter(logged_decisions) == Counter(expected_decisions)
+    assert Counter(logged_decisions) == Counter(expected_decisions), (
+        f"expected decisions {expected_decisions}, got {logged_decisions}"
+    )
     stream_pattern = rb"Surplus stream_outcome result=(complete|error|incomplete) request_id=([0-9a-f-]{36})"
     logged_outcomes = re.findall(stream_pattern, logs)
     expected_outcomes = [
         (result.encode(), request_id.encode()) for result, request_id in outcomes
     ]
-    assert Counter(logged_outcomes) == Counter(expected_outcomes)
-    assert len({request_id for _, request_id in logged_outcomes}) == len(outcomes)
+    assert Counter(logged_outcomes) == Counter(expected_outcomes), (
+        f"expected outcomes {expected_outcomes}, got {logged_outcomes}"
+    )
+    assert len({request_id for _, request_id in logged_outcomes}) == len(outcomes), (
+        "duplicate stream outcome for a request"
+    )
 
 
-def check_counters(admin, decisions, outcomes):
+def _check_counters(admin: int, decisions: Decisions, outcomes: Outcomes) -> None:
+    """Compare Envoy counters with the expected event totals."""
     client = http.client.HTTPConnection("127.0.0.1", admin, timeout=5)
     try:
         client.request("GET", "/stats?format=json&filter=surplus")
@@ -577,7 +679,8 @@ def check_counters(admin, decisions, outcomes):
         assert observed == [value], (name, value, observed)
 
 
-def stop_services(container, mocks):
+def _stop_services(container: str | None, mocks: list[Mock]) -> None:
+    """Remove the test proxy and stop every started mock."""
     try:
         if container:
             subprocess.run(
@@ -591,37 +694,51 @@ def stop_services(container, mocks):
             mock.wait(timeout=10)
 
 
-def main(folder):
-    proxy, scripted, accepting, rejecting = port(), port(), port(), port()
+def main(folder: Path) -> None:
+    """Exercise real proxy filters with isolated synthetic sellers.
+
+    Parameters
+    ----------
+    folder : Path
+        Temporary fixture directory.
+
+    Raises
+    ------
+    AssertionError
+        The proxy violates a scenario or telemetry expectation.
+    """
+    proxy, scripted, accepting, rejecting = _port(), _port(), _port(), _port()
     script_folder = folder / "scripted"
     accept_folder = folder / "accepting"
     reject_folder = folder / "rejecting"
     script_folder.mkdir()
     accept_folder.mkdir()
     reject_folder.mkdir()
-    fixtures(script_folder)
-    fixed_profile(accept_folder, 200, ACCEPT_BODY)
-    fixed_profile(reject_folder, 400, ERROR)
-    admin = config(script_folder, proxy, scripted, (rejecting, accepting))
+    _fixtures(script_folder)
+    _fixed_profile(accept_folder, 200, ACCEPT_BODY)
+    _fixed_profile(reject_folder, 400, ERROR)
+    admin = _config(script_folder, proxy, scripted, (rejecting, accepting))
     for path in (script_folder / "envoy.yaml", script_folder / "sse_guard.wasm"):
         path.chmod(0o644)
-    mocks = [
-        start_mock(script_folder, scripted),
-        start_mock(accept_folder, accepting),
-        start_mock(reject_folder, rejecting),
-    ]
+    mocks: list[Mock] = []
     container = None
     try:
-        container = start_proxy(script_folder)
+        for directory, address in (
+            (script_folder, scripted),
+            (accept_folder, accepting),
+            (reject_folder, rejecting),
+        ):
+            mocks.append(_start_mock(directory, address))
+        container = _start_proxy(script_folder)
         for service in (scripted, accepting, rejecting, proxy):
-            wait_for_service(service)
+            _wait_for_service(service)
         outcomes, decisions = exercise(proxy, scripted)
-        fixed_id = independent_seller_check(proxy, accepting, rejecting)
+        fixed_id = _independent_seller_check(proxy, accepting, rejecting)
         decisions.append(("http_400", "retry", fixed_id))
-        assert_diagnostics(container, outcomes, decisions)
-        check_counters(admin, decisions, outcomes)
+        _assert_diagnostics(container, outcomes, decisions)
+        _check_counters(admin, decisions, outcomes)
     finally:
-        stop_services(container, mocks)
+        _stop_services(container, mocks)
 
 
 if __name__ == "__main__":

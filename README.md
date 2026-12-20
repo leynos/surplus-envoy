@@ -125,7 +125,7 @@ ______________________________________________________________________
   `identity` encoding so a compressed body cannot hide the match.
 - **`sse-guard` Wasm filter**: for a `200 text/event-stream` response it holds
   the headers and buffers heartbeats until the first complete data event. A
-  recognised transient error becomes a `503` before release. At most
+  recognized transient error becomes a `503` before release. At most
   64 KiB is held by Wasm. On the Messages endpoint the guard also inspects
   plain `400` responses and non-streaming `200 application/json` replies.
   A complete non-Message reply normally becomes a `503`.
@@ -133,20 +133,11 @@ ______________________________________________________________________
 ### Thinking-mode retries
 
 The proxy can retry the exact missing-`reasoning_content` rejection once on the
-first Messages attempt, before a response is released. The retry preserves the
-submitted request and can incur an additional billable upstream request. See
-the [user guide](docs/users-guide.md) for response types, limits and journal
-correlation details. See the [migration note](docs/migrations/0.2.md) for
-the default change and the [developer guide](docs/developers-guide.md) for
-the filter contract.
-
-Envoy stats include counters named `surplus.<reason>.<phase>.<decision>`
-for `thinking_history`, `no_sellers`, `rejected_content`, `unexplained_422`
-and `non_message`. Decisions are `retry` or `pass`. Stream outcomes use
-`surplus.stream_outcome.<result>`. Phases and results match the journal.
-Only logs carry request IDs and attempt numbers. The offline test reads
-these counters on its own loopback admin listener. The deployed configuration
-leaves the admin interface disabled.
+first Messages attempt, before a response is released. Other 400s pass through
+unless they match the legacy `extra_forbidden` plus `reasoning` rule. The retry
+preserves the submitted request and can incur an additional billable request. See
+the [user guide](docs/users-guide.md), [0.2 migration note](docs/migrations/0.2.md)
+and [developer guide](docs/developers-guide.md) for details.
 
 ______________________________________________________________________
 
@@ -173,57 +164,6 @@ make all
 `validate` runs Envoy's own config check inside the
 `docker.io/envoyproxy/envoy:v1.39.6` image, the same image the quadlet uses.
 `make all` runs `check-fmt`, `lint`, `test`, `build` and `validate`.
-
-______________________________________________________________________
-
-### Reproduce the thinking-mode failure offline
-
-After `make all`, run `python3 -I tests/thinking.py` with PyYAML, Podman
-and VidaiMock 0.5.0. The test creates a loopback listener and substitutes a
-scripted upstream for Surplus. It checks the same submitted tool history
-on every attempt, final output, redacted warnings and request counts.
-The first synthetic seller can reject the same payload the second accepts.
-Persistent failures, unrelated validation errors and late errors test the
-limits of this workaround. No provider account is used.
-
-Run the abstract retry model with FizzBee 0.5.4 from the repository root.
-Use a scratch copy to keep generated files outside the checkout.
-
-```bash
-scratch=$(mktemp -d)
-cp tests/Thinking.fizz "$scratch/"
-(cd "$scratch" && fizz Thinking.fizz)
-```
-
-### What the model checks
-
-The model follows one Messages request through Wasm classification, the
-legacy Lua rules, backoff and the start of another attempt. The attempt
-counter can reach three if a retry rule breaks. The model samples the
-observed clock independently at each decision, including missing and
-backwards readings. It makes no claim about physical elapsed time or
-eventual delivery. It assumes correct event classification and an accurate
-release signal from Envoy. The wire tests exercise those boundaries
-separately. Unrelated retryable failures are outside the two-attempt bound.
-
-With the default limits of 100 actions and two concurrent actions,
-FizzBee 0.5.4 explored 318 nodes and 269 unique states. All four invariants
-held. The four reachability checks found successful recovery, a persistent
-overlapping rejection, a pass at the inspection limit and an attempt
-starting after expiry during backoff.
-
-The following independent changes to scratch copies each produced the
-expected counterexample.
-
-| Change | Violated invariant |
-| --- | --- |
-| Remove the release check in Wasm | `NoReplayAfterRelease` |
-| Allow a decision on attempt two | `Bounded` |
-| Ignore the Lua marker on an eligible second overlap | `Bounded` |
-| Remove the clock check in Wasm | `RespectDeadline` |
-| Retry unrelated invalid input | `PreservePermanentErrors` |
-| Leave a size- or time-limited overlap unmarked | `RespectDeadline` |
-| Repeat that mutation with only the bound invariant | `Bounded` |
 
 ## Licence
 

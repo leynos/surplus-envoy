@@ -89,6 +89,11 @@ impl Hold {
     }
 }
 
+/// A partially inspected or matched rejection must bypass legacy rules.
+pub fn suppress_fallback(phase: Phase, kind: BodyKind) -> bool {
+    phase == Phase::Rejected && matches!(kind, BodyKind::Unclassified | BodyKind::ThinkingHistory)
+}
+
 pub fn decide_body(phase: Phase, kind: BodyKind, request: Request, now: u64) -> Outcome {
     match kind {
         BodyKind::ThinkingHistory => {
@@ -143,6 +148,15 @@ mod tests {
 mod body_tests {
     //! Check the independent inspection and replay boundaries.
     use super::*;
+    #[test]
+    fn only_rejections_need_to_suppress_fallback() {
+        for kind in [BodyKind::Unclassified, BodyKind::ThinkingHistory] {
+            assert!(suppress_fallback(Phase::Rejected, kind));
+            assert!(!suppress_fallback(Phase::BufferedReply, kind));
+        }
+        assert!(!suppress_fallback(Phase::Rejected, BodyKind::Other));
+    }
+
     #[test]
     fn bounded_body_inspection() {
         let mut hold = Hold {

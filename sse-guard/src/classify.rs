@@ -59,26 +59,7 @@ pub enum Verdict {
     Unrecognised,
 }
 
-/// Classify the buffered start of an event stream.
-///
-/// Only dispatch complete events. A second data field can change the
-/// meaning of an otherwise complete JSON line.
-#[must_use]
-pub fn classify(prefix: &[u8]) -> Prefix {
-    let mut decoder = crate::sse::Decoder::default();
-    if let Some(event) = prefix
-        .iter()
-        .take(MAX_HELD_BYTES)
-        .find_map(|&b| decoder.accept(b))
-    {
-        return FirstEvent(&event.data).classify();
-    }
-    if prefix.len() >= MAX_HELD_BYTES {
-        Prefix::Pass
-    } else {
-        Prefix::NeedMore
-    }
-}
+pub use crate::anthropic_wire::{body_kind, classify_prefix as classify};
 
 /// The first complete `data:` line in `prefix`, if one has arrived.
 #[must_use]
@@ -94,23 +75,6 @@ pub fn first_data_line(prefix: &[u8]) -> Option<&[u8]> {
 struct FirstEvent<'a>(&'a [u8]);
 
 impl FirstEvent<'_> {
-    fn classify(&self) -> Prefix {
-        // A stream start can itself quote a rejection. Inspect the envelope
-        // before falling back to the older string-based seller diagnostics.
-        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(self.0) {
-            match value["type"].as_str() {
-                Some("message_start" | "ping") => return Prefix::Pass,
-                Some("error") if crate::anthropic_wire::thinking_envelope(&value) => {
-                    return Prefix::Rejection(Verdict::ThinkingHistory);
-                }
-                _ => {}
-            }
-        } else if matches!(self.0.trim_ascii_start().first(), Some(b'{' | b'[' | b'"')) {
-            return Prefix::Rejection(Verdict::Unrecognised);
-        }
-        self.classify_legacy()
-    }
-
     fn contains(&self, marker: &[u8]) -> bool {
         self.0.windows(marker.len()).any(|window| window == marker)
     }
@@ -137,19 +101,20 @@ impl FirstEvent<'_> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyKind {
+    Unclassified,
     ThinkingHistory,
     Message,
     Other,
 }
 
-/// Translate the complete buffered body before applying either policy.
-pub fn body_kind(body: &[u8]) -> BodyKind {
-    if crate::anthropic_wire::thinking_error(body) {
-        BodyKind::ThinkingHistory
-    } else if classify_json(body, true) == JsonVerdict::Pass {
-        BodyKind::Message
-    } else {
-        BodyKind::Other
+/// Only legacy wire formats need the original text for seller diagnostics.
+pub(crate) fn classify_event(kind: crate::anthropic_wire::EventKind, data: &[u8]) -> Prefix {
+    use crate::anthropic_wire::EventKind;
+    match kind {
+        EventKind::Start | EventKind::Stop => Prefix::Pass,
+        EventKind::Thinking => Prefix::Rejection(Verdict::ThinkingHistory),
+        EventKind::Malformed => Prefix::Rejection(Verdict::Unrecognised),
+        EventKind::Error | EventKind::Other => FirstEvent(data).classify_legacy(),
     }
 }
 
@@ -184,10 +149,9 @@ pub fn classify_json(prefix: &[u8], complete: bool) -> JsonVerdict {
     if !complete {
         return JsonVerdict::NeedMore;
     }
-    if serde_json::from_slice::<serde_json::Value>(prefix).is_ok_and(|v| v["type"] == "message") {
-        JsonVerdict::Pass
-    } else {
-        JsonVerdict::NotAMessage
+    match body_kind(prefix) {
+        BodyKind::Message | BodyKind::Unclassified => JsonVerdict::Pass,
+        BodyKind::Other | BodyKind::ThinkingHistory => JsonVerdict::NotAMessage,
     }
 }
 
@@ -338,6 +302,17 @@ mod tests {
         #[case] expected: JsonVerdict,
     ) {
         assert_eq!(classify_json(prefix, complete), expected);
+    }
+
+    #[test]
+    fn inspection_failure_cannot_authorize_replay() {
+        let input = format!("{}0{}", "[".repeat(160), "]".repeat(160));
+        let body =
+            format!(r#"{{"type":"message","content":[{{"type":"tool_use","input":{input}}}]}}"#);
+        assert!(body.len() < MAX_HELD_BYTES);
+        assert_eq!(body_kind(body.as_bytes()), BodyKind::Unclassified);
+        assert_eq!(classify_json(body.as_bytes(), true), JsonVerdict::Pass);
+        assert_eq!(body_kind(b"{"), BodyKind::Unclassified);
     }
 
     #[test]

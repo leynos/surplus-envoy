@@ -5,9 +5,11 @@
 The proxy recognizes the exact `invalid_request_error` that says the request
 must pass back `reasoning_content`. It can retry this rejection once, on the
 first attempt of a Messages `POST`, when the response is an HTTP 400, a held
-server-sent event (SSE) error, or a non-streaming JSON response. Unrelated 400
-responses pass through. The request body is preserved and the proxy does not
-create or log model reasoning.
+server-sent event (SSE) error, or a non-streaming JSON response. Other 400s
+pass through when they do not match a legacy Lua rule. In particular, a 400
+that also contains both `extra_forbidden` and `reasoning` may match that older
+rule and be rewritten to 503 for retry. The request body is preserved and the
+proxy does not create or log model reasoning.
 
 The retry decision requires a known request start time and a whole-second Unix
 clock reading at or after that start and less than 300 seconds later. Clock
@@ -40,3 +42,7 @@ the hold deadline. This also suppresses legacy fallback retries. After
 release the observer reads lines of up to 64 KiB without holding delivery.
 Longer lines can lose specific diagnostics. Completion requires the blank
 line terminating the event.
+
+If a nonempty buffered reply cannot be parsed, including a valid Message
+with tool input deeper than the JSON parser allows, the proxy passes it
+through. A failed inspection cannot establish a retryable error.

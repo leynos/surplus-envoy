@@ -2,6 +2,79 @@
 //! an SSE data field. The filter uses thinking_error for buffered bodies.
 //! The prefix classifier and released-stream observer share thinking_envelope.
 
+use crate::classify::{BodyKind, MAX_HELD_BYTES, Prefix};
+
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+pub(crate) enum EventKind {
+    Start,
+    Stop,
+    Thinking,
+    Error,
+    Malformed,
+    Other,
+}
+
+/// Share one interpretation of the event payload before and after release.
+pub(crate) fn decode_event(event: &crate::sse::Event) -> EventKind {
+    if event.oversized {
+        return EventKind::Malformed;
+    }
+    match serde_json::from_slice::<serde_json::Value>(&event.data) {
+        Ok(value) => match value["type"].as_str() {
+            Some("message_start" | "ping") => EventKind::Start,
+            Some("message_stop") => EventKind::Stop,
+            Some("error") if thinking_envelope(&value) => EventKind::Thinking,
+            Some("error") => EventKind::Error,
+            _ => EventKind::Other,
+        },
+        Err(_)
+            if matches!(
+                event.data.trim_ascii_start().first(),
+                Some(b'{' | b'[' | b'"')
+            ) =>
+        {
+            EventKind::Malformed
+        }
+        Err(_) => EventKind::Other,
+    }
+}
+
+/// Classify the buffered start of an event stream.
+///
+/// Only dispatch complete events. A second data field can change the
+/// meaning of an otherwise complete JSON line.
+#[must_use]
+pub fn classify_prefix(prefix: &[u8]) -> Prefix {
+    let mut decoder = crate::sse::Decoder::default();
+    if let Some(event) = prefix
+        .iter()
+        .take(MAX_HELD_BYTES)
+        .find_map(|&b| decoder.accept(b))
+    {
+        return crate::classify::classify_event(decode_event(&event), &event.data);
+    }
+    if prefix.len() >= MAX_HELD_BYTES {
+        Prefix::Pass
+    } else {
+        Prefix::NeedMore
+    }
+}
+
+/// Translate the complete buffered body before applying either policy.
+pub fn body_kind(body: &[u8]) -> BodyKind {
+    if body.is_empty() {
+        return BodyKind::Other;
+    }
+    match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(value) if thinking_envelope(&value) => BodyKind::ThinkingHistory,
+        Ok(value) if value["type"] == "message" => BodyKind::Message,
+        Ok(_) => BodyKind::Other,
+        // A parse error can also mean a valid, deeply nested tool input.
+        // Never reinterpret an inspection failure as permission to replay.
+        Err(_) => BodyKind::Unclassified,
+    }
+}
+
 const MESSAGE: &str =
     "The `reasoning_content` in the thinking mode must be passed back to the API.";
 
@@ -43,7 +116,7 @@ pub(crate) fn valid_id(id: &str) -> bool {
 mod tests {
     //! Check exact envelope recognition and rejection of malformed JSON.
     use super::*;
-    use crate::classify::{Prefix, Verdict, classify};
+    use crate::classify::{Verdict, classify};
     use serde_json::json;
 
     #[test]

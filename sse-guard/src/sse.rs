@@ -51,7 +51,9 @@ impl Decoder {
         if self.line.starts_with(b"data:") || self.line == b"data" {
             self.append_data();
         } else if let Some(name) = self.line.strip_prefix(b"event:") {
-            self.error = !self.discard_line && name.trim_ascii() == b"error";
+            self.error = !self.discard_line && name.strip_prefix(b" ").unwrap_or(name) == b"error";
+        } else if self.line == b"event" {
+            self.error = false;
         }
         self.line.clear();
         self.discard_line = false;
@@ -86,6 +88,23 @@ impl Decoder {
 mod tests {
     //! Exercise dispatch boundaries across all SSE line endings.
     use super::*;
+    #[test]
+    fn event_names_remove_only_one_space_and_reset() {
+        for (fields, expected) in [
+            ("event:error", true),
+            ("event: error", true),
+            ("event:  error", false),
+            ("event:error ", false),
+            ("event:error\nevent", false),
+            ("event:error\nevent:", false),
+        ] {
+            let mut decoder = Decoder::default();
+            let wire = format!("{fields}\ndata: {{}}\n\n");
+            let event = wire.bytes().find_map(|b| decoder.accept(b)).unwrap();
+            assert_eq!(event.error, expected, "{fields}");
+        }
+    }
+
     #[test]
     fn joins_fields_only_at_the_blank_line() {
         for newline in ["\r", "\r\n", "\n"] {

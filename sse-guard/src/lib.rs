@@ -56,7 +56,9 @@ mod filter {
     use crate::classify::{BodyKind, MAX_HELD_BYTES, Prefix, Verdict, body_kind, classify};
     use crate::http_translation;
     use crate::stream_observer::{Observation, StreamSink};
-    use crate::stream_policy::{Hold, Inspection, Outcome, Reason, decide_body, decide_stream};
+    use crate::stream_policy::{
+        Hold, Inspection, Outcome, Reason, decide_body, decide_stream, suppress_fallback,
+    };
     use crate::telemetry::Correlation;
     use crate::thinking::{Decision, Phase, Request};
 
@@ -114,41 +116,25 @@ mod filter {
                 done,
                 since: self.held_since,
             };
-            let state = hold.inspect(now);
-            let decision = match state {
+            let kind = match hold.inspect(now) {
                 Inspection::Wait => return Action::Pause,
-                Inspection::Limit => return self.unclassified(),
-                Inspection::Read => {
-                    let Some(body) = self.read_prefix(size) else {
-                        return self.unclassified();
-                    };
-                    decide_body(self.phase, body_kind(&body), self.request(), now)
-                }
+                Inspection::Limit => BodyKind::Unclassified,
+                Inspection::Read => self
+                    .read_prefix(size)
+                    .as_deref()
+                    .map_or(BodyKind::Unclassified, body_kind),
             };
-            if let Outcome::Report(reason, decision) = decision {
-                if self.phase == Phase::Rejected {
-                    self.set_http_response_header(CHECKED, Some("1"));
-                }
+            if suppress_fallback(self.phase, kind) {
+                self.set_http_response_header(CHECKED, Some("1"));
+            }
+            if kind == BodyKind::Unclassified {
+                self.context.warn("passing unclassified buffered response");
+            }
+            if let Outcome::Report(reason, decision) =
+                decide_body(self.phase, kind, self.request(), now)
+            {
                 self.apply_decision(reason, decision);
             }
-            self.release()
-        }
-
-        fn unclassified(&mut self) -> Action {
-            if self.phase == Phase::Rejected {
-                self.pass_unclassified()
-            } else {
-                self.context.warn("passing unclassified buffered response");
-                self.release()
-            }
-        }
-
-        // A partial body cannot rule out an overlap. Suppress the Lua
-        // fallback also when the size or hold budget prevented inspection.
-        fn pass_unclassified(&mut self) -> Action {
-            self.set_http_response_header(CHECKED, Some("1"));
-            self.context
-                .warn("passing unclassified 400 at inspection limit");
             self.release()
         }
 
@@ -300,6 +286,9 @@ mod filter {
                 self.messages_request,
             );
             self.phase = phase;
+            if end_of_stream && phase == Phase::HeldStream {
+                return self.release_stream(0, true, false);
+            }
             if phase == Phase::Pass || end_of_stream {
                 if let Outcome::Report(reason, decision) =
                     decide_body(phase, BodyKind::Other, self.request(), self.now())

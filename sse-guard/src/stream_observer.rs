@@ -2,7 +2,7 @@
 //! The Wasm stream sink correlates a complete, error or incomplete outcome
 //! with a request ID. It logs no response excerpts.
 
-use serde_json::Value;
+use crate::anthropic_wire::{EventKind, decode_event};
 
 #[cfg(test)]
 const MAX_LINE_BYTES: usize = crate::classify::MAX_HELD_BYTES;
@@ -83,19 +83,11 @@ impl StreamObserver {
 }
 
 fn terminal(event: crate::sse::Event) -> Option<(StreamOutcome, bool)> {
-    let value = (!event.oversized)
-        .then(|| serde_json::from_slice::<Value>(&event.data).ok())
-        .flatten();
-    let kind = value.as_ref().and_then(|v| v["type"].as_str());
-    if event.error || kind == Some("error") {
-        return Some((
-            StreamOutcome::Error,
-            value
-                .as_ref()
-                .is_some_and(crate::anthropic_wire::thinking_envelope),
-        ));
+    let kind = decode_event(&event);
+    if event.error || matches!(kind, EventKind::Error | EventKind::Thinking) {
+        return Some((StreamOutcome::Error, kind == EventKind::Thinking));
     }
-    (kind == Some("message_stop")).then_some((StreamOutcome::Complete, false))
+    (kind == EventKind::Stop).then_some((StreamOutcome::Complete, false))
 }
 
 /// Suppress duplicate rejection diagnostics without changing the outcome.
@@ -129,6 +121,13 @@ impl StreamSink {
 mod tests {
     //! Check terminal event framing and bounded observation across chunks.
     use super::*;
+
+    #[test]
+    fn header_only_stream_has_one_incomplete_report() {
+        let mut sink = StreamSink::new(false);
+        assert_eq!(sink.finish().unwrap().outcome, StreamOutcome::Incomplete);
+        assert_eq!(sink.finish(), None);
+    }
 
     #[test]
     fn split_terminal_event_reports_complete_once() {

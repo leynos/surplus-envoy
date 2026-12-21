@@ -7,7 +7,7 @@
 //! If that line is a no-sellers error and the retry budget allows, the
 //! status becomes 503 so the route's 5xx retry policy tries again; otherwise
 //! the held prefix is released unchanged and the rest streams through. A
-//! stream held for `MAX_HOLD_SECS` without a decision is also released, so
+//! stream held for `INSPECTION_BUDGET_SECS` without a decision is also released, so
 //! Envoy's stream idle timeout cannot fire while nothing reaches the client.
 //!
 //! A non-streaming `200 application/json` reply to `POST /v1/messages` is
@@ -15,29 +15,60 @@
 //! complete body without one is what Claude Code rejects as "JSON but not a
 //! Message", so it becomes a 503 and is retried too, within the same budget.
 //!
+//! An exact thinking-history rejection on a Messages request gets at most
+//! one replay, whether it arrives as HTTP 400 or a held first SSE event.
+//! Released SSE bodies are observed only for redacted diagnostics.
+//!
 //! Holding headers while reading the body needs the Wasm filter's
 //! `allow_on_headers_stop_iteration: true`; without it Envoy turns the
 //! header pause into "stop all iteration" and never delivers the body.
 
+pub mod anthropic_wire;
+pub mod buffering;
 pub mod classify;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod diagnostic;
+#[cfg(test)]
+mod properties;
+pub mod response;
+mod sse;
+pub mod stream_observer;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod stream_policy;
+#[cfg(target_arch = "wasm32")]
+mod telemetry;
+pub mod thinking;
+
+pub mod budget;
+pub mod http_translation;
 
 #[cfg(target_arch = "wasm32")]
 mod filter {
+    //! Each upstream attempt has its own proxy-wasm HttpContext. It buffers
+    //! prefixes for classify, applies thinking decisions within RETRY_BUDGET_SECS
+    //! and delegates released bytes to the telemetry stream observer.
+
     use std::time::UNIX_EPOCH;
 
-    use proxy_wasm::hostcalls;
     use proxy_wasm::traits::{Context, HttpContext};
     use proxy_wasm::types::{Action, LogLevel};
 
-    use crate::classify::{
-        JsonVerdict, MAX_HELD_BYTES, MAX_HOLD_SECS, Verdict, classify, classify_json,
-        first_data_line, is_error_event, is_messages_path, within_budget,
-    };
+    use crate::anthropic_wire::valid_id;
 
-    /// Stop retrying no-sellers failures after this many seconds, so one more
-    /// attempt of a few minutes still ends inside Claude Code's ten-minute
-    /// request timeout.
-    const RETRY_BUDGET_SECS: u64 = 300;
+    use crate::anthropic_wire::{body_kind, classify_prefix as classify};
+    use crate::buffering::{Hold, Inspection, MAX_HELD_BYTES};
+    use crate::http_translation;
+    use crate::response::BodyKind;
+    use crate::stream_observer::{Observation, StreamSink};
+    use crate::stream_policy::{
+        HeaderAction, Outcome, Reason, decide_body, decide_stream, route_headers, suppress_fallback,
+    };
+    use crate::telemetry::Correlation;
+    use crate::thinking::{Decision, Phase, Request};
+
+    // Response filters run in reverse order. Lua strips this internal
+    // marker before its legacy rules can override a Wasm pass decision.
+    const CHECKED: &str = "x-surplus-thinking-checked";
 
     // `proxy_wasm::main!` defines `_initialize`, which current Rust already
     // links in from the WASI reactor start-up code, so the two collide.
@@ -55,16 +86,13 @@ mod filter {
     #[derive(Default)]
     struct Guard {
         started_at: Option<u64>,
-        holding: bool,
-        /// Whether the held response is a non-streaming JSON reply rather
-        /// than an event stream.
-        holding_json: bool,
+        phase: Phase,
+        context: Correlation,
         /// Whether this request is a `POST` to the Messages endpoint.
         messages_request: bool,
         /// When this attempt's response headers were paused.
         held_since: Option<u64>,
-        /// Whether an error after release has been logged; one is enough.
-        logged_late_error: bool,
+        stream: Option<StreamSink>,
     }
 
     impl Guard {
@@ -74,78 +102,157 @@ mod filter {
                 .map_or(0, |elapsed| elapsed.as_secs())
         }
 
-        /// Log the first error event that arrives after the stream was
-        /// released. By then the status has gone, so it cannot be retried,
-        /// but the log records the exact shape for a future rule.
-        fn log_late_error(&mut self, body_size: usize) {
-            if self.logged_late_error || body_size == 0 {
-                return;
+        fn apply_decision(&self, reason: Reason, decision: Decision) {
+            self.context.record_decision(reason, self.phase, decision);
+            if decision == Decision::Retry {
+                self.set_http_response_header(":status", Some("503"));
             }
-            let chunk = self
-                .get_http_response_body(0, body_size.min(MAX_HELD_BYTES))
-                .unwrap_or_default();
-            if is_error_event(&chunk) {
-                self.logged_late_error = true;
-                warn(&format!(
-                    "Surplus stream failed after release: {}",
-                    shown(&chunk)
-                ));
+        }
+
+        fn request(&self) -> Request {
+            http_translation::request(self.messages_request, self.context.attempt, self.started_at)
+        }
+
+        fn on_buffered(&mut self, size: usize, done: bool) -> Action {
+            let now = self.now();
+            let hold = Hold {
+                size,
+                done,
+                since: self.held_since,
+            };
+            let kind = match hold.inspect(now) {
+                Inspection::Wait => return Action::Pause,
+                Inspection::Limit => BodyKind::Unclassified,
+                Inspection::Read => self
+                    .read_prefix(size)
+                    .as_deref()
+                    .map_or(BodyKind::Unclassified, body_kind),
+            };
+            if suppress_fallback(self.phase, kind) {
+                self.set_http_response_header(CHECKED, Some("1"));
             }
+            if kind == BodyKind::Unclassified {
+                self.context.warn("passing unclassified buffered response");
+            }
+            if let Outcome::Report(reason, decision) =
+                decide_body(self.phase, kind, self.request(), now)
+            {
+                self.apply_decision(reason, decision);
+            }
+            self.release()
         }
 
         fn release(&mut self) -> Action {
-            self.holding = false;
-            self.holding_json = false;
+            self.phase = Phase::Pass;
             Action::Continue
         }
 
-        /// Make a reply that is not a Message retryable, within the budget.
-        fn retry_not_a_message(&mut self, body: &[u8]) {
-            if within_budget(self.started_at, self.now(), RETRY_BUDGET_SECS) {
-                warn(&format!(
-                    "retrying Surplus JSON reply that is not a Message: {}",
-                    shown(body)
-                ));
-                self.set_http_response_header(":status", Some("503"));
-            } else {
-                warn(&format!(
-                    "passing Surplus JSON reply that is not a Message through: retry budget spent: {}",
-                    shown(body)
-                ));
+        fn on_released_stream(&mut self, size: usize, end_of_stream: bool) -> Action {
+            self.observe_buffered_stream(size, end_of_stream);
+            Action::Continue
+        }
+
+        fn release_stream(
+            &mut self,
+            body_size: usize,
+            end_of_stream: bool,
+            reported: bool,
+        ) -> Action {
+            self.phase = Phase::ReleasedStream;
+            self.stream = Some(StreamSink::new(reported));
+            self.observe_buffered_stream(body_size, end_of_stream);
+            Action::Continue
+        }
+
+        fn observe_buffered_stream(&mut self, body_size: usize, end_of_stream: bool) {
+            let mut offset = 0;
+            while offset < body_size {
+                let requested = (body_size - offset).min(MAX_HELD_BYTES);
+                let Some(chunk) = self
+                    .get_http_response_body(offset, requested)
+                    .filter(|bytes| !bytes.is_empty())
+                else {
+                    self.context
+                        .warn("stopping observation after a stream read failure");
+                    self.finish_stream();
+                    return;
+                };
+                let Some(sink) = self.stream.as_mut() else {
+                    break;
+                };
+                if let Some(report) = sink.push(&chunk) {
+                    self.record_report(report);
+                    return;
+                }
+                offset += chunk.len();
+                if sink.finished() {
+                    break;
+                }
+                if chunk.len() < requested {
+                    break;
+                }
+            }
+            if end_of_stream {
+                self.finish_stream();
             }
         }
 
-        fn on_json_body(&mut self, body_size: usize, end_of_stream: bool) -> Action {
-            let prefix = self
-                .get_http_response_body(0, body_size.min(MAX_HELD_BYTES))
-                .unwrap_or_default();
-            match classify_json(&prefix, end_of_stream) {
-                JsonVerdict::NeedMore => {
-                    if within_budget(self.held_since, self.now(), MAX_HOLD_SECS) {
-                        Action::Pause
-                    } else {
-                        warn("releasing Surplus JSON reply held too long without a decision");
-                        self.release()
+        fn record_report(&self, report: Observation) {
+            if report.thinking_history {
+                self.context.record_decision(
+                    Reason::Thinking,
+                    Phase::ReleasedStream,
+                    Decision::Pass,
+                );
+            }
+            self.context.record_outcome(report.outcome);
+        }
+
+        fn finish_stream(&mut self) {
+            if let Some(report) = self.stream.as_mut().and_then(StreamSink::finish) {
+                self.record_report(report);
+            }
+        }
+
+        fn read_prefix(&self, size: usize) -> Option<Vec<u8>> {
+            let bytes = self.get_http_response_body(0, size.min(MAX_HELD_BYTES));
+            if bytes.is_none() {
+                self.context
+                    .warn("passing unclassified response after a body read failure");
+            }
+            bytes
+        }
+
+        fn on_held_stream(&mut self, body_size: usize, end_of_stream: bool) -> Action {
+            let Some(prefix) = self.read_prefix(body_size) else {
+                return self.release();
+            };
+            let now = self.now();
+            let can_hold = Hold {
+                size: body_size,
+                done: end_of_stream,
+                since: self.held_since,
+            }
+            .inspect(now)
+                == Inspection::Wait;
+            let verdict = classify(&prefix);
+            let outcome = decide_stream(verdict, can_hold, self.request(), now);
+            let reported = outcome.reported_thinking();
+            match outcome {
+                Outcome::Hold => return Action::Pause,
+                Outcome::Pass(Some(message)) => {
+                    self.context.warn(crate::diagnostic::warning(message))
+                }
+                Outcome::Pass(None) => {}
+                Outcome::Report(reason, decision) => {
+                    self.apply_decision(reason, decision);
+                    if decision == Decision::Retry {
+                        return self.release();
                     }
                 }
-                JsonVerdict::NotAMessage => {
-                    self.retry_not_a_message(&prefix);
-                    self.release()
-                }
-                JsonVerdict::Pass => self.release(),
             }
+            self.release_stream(body_size, end_of_stream, reported)
         }
-    }
-
-    /// The first 300 bytes of `bytes`, for a log line.
-    fn shown(bytes: &[u8]) -> String {
-        // One log line per event: newlines would split it in the journal.
-        String::from_utf8_lossy(&bytes[..bytes.len().min(300)]).replace('\n', "\\n")
-    }
-
-    fn warn(message: &str) {
-        // Logging must never fail the request.
-        let _ = hostcalls::log(LogLevel::Warn, message);
     }
 
     impl Context for Guard {}
@@ -159,94 +266,59 @@ mod filter {
                 .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
                 .and_then(|nanos| u64::try_from(i64::from_le_bytes(nanos)).ok())
                 .map(|nanos| nanos / 1_000_000_000);
-            self.messages_request = self.get_http_request_header(":method").as_deref()
-                == Some("POST")
-                && self
-                    .get_http_request_header(":path")
-                    .is_some_and(|path| is_messages_path(&path));
+            self.context.attempt = self
+                .get_http_request_header("x-envoy-attempt-count")
+                .and_then(|value| value.parse::<u32>().ok().filter(|n| n.to_string() == value));
+            self.context.id = self
+                .get_http_request_header("x-request-id")
+                .filter(|id| valid_id(id));
+            self.messages_request = http_translation::messages_post(
+                self.get_http_request_header(":method").as_deref(),
+                self.get_http_request_header(":path").as_deref(),
+            );
             Action::Continue
         }
 
         fn on_http_response_headers(&mut self, _: usize, end_of_stream: bool) -> Action {
-            let is_ok = self.get_http_response_header(":status").as_deref() == Some("200");
-            let content_type = self.get_http_response_header("content-type");
-            let is_stream = is_ok
-                && content_type
-                    .as_deref()
-                    .is_some_and(|value| value.starts_with("text/event-stream"));
-            let is_json_reply = is_ok
-                && self.messages_request
-                && content_type
-                    .as_deref()
-                    .is_some_and(|value| value.starts_with("application/json"));
-            if is_json_reply && end_of_stream {
-                // An empty body is not a Message either.
-                self.retry_not_a_message(b"");
-                return Action::Continue;
+            let phase = http_translation::response_phase(
+                self.get_http_response_header(":status").as_deref(),
+                &self
+                    .get_http_response_header("content-type")
+                    .unwrap_or_default(),
+                self.messages_request,
+            );
+            self.phase = phase;
+            match route_headers(phase, end_of_stream) {
+                HeaderAction::ReleaseIncomplete => self.release_stream(0, true, false),
+                HeaderAction::InspectEmpty => {
+                    if let Outcome::Report(reason, decision) =
+                        decide_body(phase, BodyKind::Other, self.request(), self.now())
+                    {
+                        self.apply_decision(reason, decision);
+                    }
+                    Action::Continue
+                }
+                HeaderAction::Hold => {
+                    self.held_since = Some(self.now());
+                    Action::Pause
+                }
             }
-            if !(is_stream || is_json_reply) || end_of_stream {
-                return Action::Continue;
-            }
-            self.holding = true;
-            self.holding_json = is_json_reply;
-            self.held_since = Some(self.now());
-            Action::Pause
         }
 
         fn on_http_response_body(&mut self, body_size: usize, end_of_stream: bool) -> Action {
-            if !self.holding {
-                self.log_late_error(body_size);
-                return Action::Continue;
+            match self.phase {
+                Phase::Pass => Action::Continue,
+                Phase::ReleasedStream => self.on_released_stream(body_size, end_of_stream),
+
+                Phase::Rejected | Phase::BufferedReply => {
+                    self.on_buffered(body_size, end_of_stream)
+                }
+                Phase::HeldStream => self.on_held_stream(body_size, end_of_stream),
             }
-            if self.holding_json {
-                return self.on_json_body(body_size, end_of_stream);
-            }
-            let prefix = self
-                .get_http_response_body(0, body_size.min(MAX_HELD_BYTES))
-                .unwrap_or_default();
-            match classify(&prefix) {
-                Verdict::NeedMore if !end_of_stream && body_size < MAX_HELD_BYTES => {
-                    if within_budget(self.held_since, self.now(), MAX_HOLD_SECS) {
-                        Action::Pause
-                    } else {
-                        warn("releasing Surplus stream held too long without an event");
-                        self.release()
-                    }
-                }
-                retryable @ (Verdict::NoSellers
-                | Verdict::RejectedContent
-                | Verdict::RejectedWithoutReason) => {
-                    let what = match retryable {
-                        Verdict::NoSellers => "found no available sellers",
-                        Verdict::RejectedContent => "rejected list-form message content",
-                        _ => "was rejected upstream with an unexplained 422",
-                    };
-                    if within_budget(self.started_at, self.now(), RETRY_BUDGET_SECS) {
-                        warn(&format!("retrying Surplus stream that {what}"));
-                        self.set_http_response_header(":status", Some("503"));
-                    } else {
-                        warn(&format!(
-                            "passing Surplus stream that {what} through: retry budget spent"
-                        ));
-                    }
-                    self.release()
-                }
-                Verdict::OtherError => {
-                    warn(&format!(
-                        "passing Surplus stream error through: {}",
-                        shown(first_data_line(&prefix).unwrap_or(&prefix))
-                    ));
-                    self.release()
-                }
-                Verdict::Unrecognised => {
-                    warn(&format!(
-                        "passing Surplus stream with an unrecognised first event: {}",
-                        shown(first_data_line(&prefix).unwrap_or(&prefix))
-                    ));
-                    self.release()
-                }
-                Verdict::NeedMore | Verdict::Pass => self.release(),
-            }
+        }
+
+        fn on_log(&mut self) {
+            self.finish_stream();
         }
     }
 }

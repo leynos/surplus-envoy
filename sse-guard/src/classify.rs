@@ -1,4 +1,4 @@
-//! Decide what to do with the start of a Surplus server-sent event stream.
+//! Compatibility entry points for classifying buffered responses and streams.
 //!
 //! Surplus answers `200 text/event-stream` at once, then sends `: heartbeat`
 //! comments while it looks for a seller. When none is available, the first
@@ -6,81 +6,9 @@
 //! status line has gone, so Envoy cannot retry it. The filter holds the
 //! headers back until the first event arrives and decides with [`classify`].
 
-/// Text that marks a stream which failed before any seller produced output.
-pub const NO_SELLERS: &[u8] = b"No available sellers";
-
-/// Texts that together mark a backend that rejected list-form message
-/// `content`. Other backends accept the same request, so it is worth
-/// retrying. Surplus sends this either as a 400, which the Lua filter
-/// handles, or as the first event of a 200 stream, handled here.
-pub const REJECTED_CONTENT: [&[u8]; 2] = [b"string_type", b"Input should be a valid string"];
-
-/// Texts that together mark a backend that refused the request with an
-/// unexplained 422. Surplus reports it as "upstream rejected the request
-/// (HTTP 422 Unprocessable Entity) without a reason"; the same request
-/// succeeds on another backend, so it is worth retrying. Like the content
-/// rejection, it arrives either as a 400 (the Lua filter) or as the first
-/// event of a 200 stream (here).
-pub const REJECTED_WITHOUT_REASON: [&[u8]; 2] =
-    [b"HTTP 422 Unprocessable Entity", b"without a reason"];
-
-/// Release a held stream unchanged once it has been held this long without
-/// a decision. Nothing reaches the client while a stream is held, so Envoy's
-/// stream idle timeout (300 s by default) would otherwise end a long seller
-/// search with a local 504 that is never retried. Releasing first lets the
-/// heartbeats through, and they keep the stream alive.
-pub const MAX_HOLD_SECS: u64 = 240;
-
-/// Release a held stream once this many bytes have arrived without a
-/// decision. Heartbeats are a few bytes each, so this is only a safety valve
-/// that bounds the memory one held stream can use.
-pub const MAX_HELD_BYTES: usize = 64 * 1024;
-
-/// What to do with a held stream after reading its buffered prefix.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Verdict {
-    /// Only comments, blank lines or non-data fields so far; keep holding.
-    NeedMore,
-    /// The first event is an ordinary start (`message_start` or `ping`), or
-    /// the prefix grew too large to keep holding. Release it unchanged.
-    Pass,
-    /// The first event is a no-sellers error. Present it as retryable.
-    NoSellers,
-    /// The first event rejects list-form message content. Present it as
-    /// retryable.
-    RejectedContent,
-    /// The first event is an unexplained upstream 422. Present it as
-    /// retryable.
-    RejectedWithoutReason,
-    /// The first event is some other error. Release it unchanged, but log it.
-    OtherError,
-    /// The first event is neither an ordinary start nor a known error.
-    /// Release it unchanged, but log it so its shape can be studied.
-    Unrecognised,
-}
-
-/// Classify the buffered start of an event stream.
-///
-/// Only complete lines are considered, so a `data:` line split across body
-/// chunks waits for the rest of the line instead of being misread.
-#[must_use]
-pub fn classify(prefix: &[u8]) -> Verdict {
-    let mut rest = prefix;
-    while let Some(end) = rest.iter().position(|&b| b == b'\n') {
-        let line = &rest[..end];
-        rest = &rest[end + 1..];
-        if line.starts_with(b"data:") {
-            return classify_first_data(line);
-        }
-        // Blank lines, `: heartbeat` comments and fields such as
-        // `event: error` come before the data that decides the stream.
-    }
-    if prefix.len() >= MAX_HELD_BYTES {
-        Verdict::Pass
-    } else {
-        Verdict::NeedMore
-    }
-}
+pub use crate::anthropic_wire::{body_kind, classify_prefix as classify};
+pub use crate::buffering::MAX_HELD_BYTES;
+pub use crate::response::{BodyKind, Prefix, Verdict};
 
 /// The first complete `data:` line in `prefix`, if one has arrived.
 #[must_use]
@@ -90,26 +18,6 @@ pub fn first_data_line(prefix: &[u8]) -> Option<&[u8]> {
     complete
         .split(|&b| b == b'\n')
         .find(|line| line.starts_with(b"data:"))
-}
-
-/// Classify the first `data:` line of a stream.
-fn classify_first_data(line: &[u8]) -> Verdict {
-    if contains(line, NO_SELLERS) {
-        Verdict::NoSellers
-    } else if REJECTED_CONTENT.iter().all(|text| contains(line, text)) {
-        Verdict::RejectedContent
-    } else if REJECTED_WITHOUT_REASON
-        .iter()
-        .all(|text| contains(line, text))
-    {
-        Verdict::RejectedWithoutReason
-    } else if is_error_event(line) {
-        Verdict::OtherError
-    } else if has_type(line, b"message_start") || has_type(line, b"ping") {
-        Verdict::Pass
-    } else {
-        Verdict::Unrecognised
-    }
 }
 
 /// What to do with the held start of a non-streaming `200 application/json`
@@ -137,144 +45,86 @@ pub enum JsonVerdict {
 /// whose key is never a `type` value, so the two cannot be confused.
 #[must_use]
 pub fn classify_json(prefix: &[u8], complete: bool) -> JsonVerdict {
-    if has_type(prefix, b"message") || prefix.len() >= MAX_HELD_BYTES {
-        JsonVerdict::Pass
-    } else if complete {
-        JsonVerdict::NotAMessage
-    } else {
-        JsonVerdict::NeedMore
+    if prefix.len() >= MAX_HELD_BYTES {
+        return JsonVerdict::Pass;
     }
-}
-
-/// Whether an upstream request path is the Messages endpoint, after the
-/// route's `/anthropic/` prefix rewrite and ignoring any query string such
-/// as `?beta=true`. `count_tokens` and other endpoints return other shapes.
-#[must_use]
-pub fn is_messages_path(path: &str) -> bool {
-    path.split('?')
-        .next()
-        .is_some_and(|path| path.ends_with("/v1/messages"))
-}
-
-/// Whether a stream may be retried, given when the downstream request began
-/// and the retry time budget, both in whole seconds since the Unix epoch.
-///
-/// A retried attempt can spend minutes heartbeating before it fails again,
-/// and Claude Code abandons a request after ten minutes by default, so only
-/// retry while a further attempt could still finish within that limit.
-#[must_use]
-pub fn within_budget(started_at: Option<u64>, now: u64, budget_secs: u64) -> bool {
-    started_at.is_some_and(|start| now.saturating_sub(start) < budget_secs)
-}
-
-/// Whether an SSE `data:` line, or any chunk, carries an error event.
-///
-/// Matches the event's `"type":"error"` field rather than the bare word
-/// `error`, which ordinary model output can contain.
-#[must_use]
-pub fn is_error_event(chunk: &[u8]) -> bool {
-    has_type(chunk, b"error")
-}
-
-/// Whether `chunk` contains a JSON `"type"` member whose value is `name`,
-/// allowing whitespace around the colon, as in `"type": "ping"`.
-fn has_type(chunk: &[u8], name: &[u8]) -> bool {
-    const KEY: &[u8] = b"\"type\"";
-    let mut rest = chunk;
-    while let Some(at) = find(rest, KEY) {
-        rest = &rest[at + KEY.len()..];
-        let value = rest.trim_ascii_start();
-        let Some(value) = value.strip_prefix(b":") else {
-            continue;
-        };
-        let value = value.trim_ascii_start();
-        if let Some(value) = value.strip_prefix(b"\"")
-            && value
-                .strip_prefix(name)
-                .is_some_and(|tail| tail.starts_with(b"\""))
-        {
-            return true;
-        }
+    if !complete {
+        return JsonVerdict::NeedMore;
     }
-    false
-}
-
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
+    match body_kind(prefix) {
+        BodyKind::Message | BodyKind::Unclassified => JsonVerdict::Pass,
+        BodyKind::Other | BodyKind::ThinkingHistory => JsonVerdict::NotAMessage,
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    //! Exercise seller prefixes and complete response classification.
     use super::*;
     use rstest::rstest;
 
     #[rstest]
-    #[case::empty(b"", Verdict::NeedMore)]
-    #[case::heartbeats_only(b": heartbeat\n\n: heartbeat\n\n", Verdict::NeedMore)]
+    #[case::empty(b"", Prefix::NeedMore)]
+    #[case::heartbeats_only(b": heartbeat\n\n: heartbeat\n\n", Prefix::NeedMore)]
     #[case::partial_data_line(
         b": heartbeat\n\ndata: {\"error\":{\"message\":\"No avail",
-        Verdict::NeedMore
+        Prefix::NeedMore
     )]
-    #[case::event_field_without_data(b"event: error\n", Verdict::NeedMore)]
+    #[case::event_field_without_data(b"event: error\n", Prefix::NeedMore)]
     #[case::no_sellers_after_heartbeats(
         b": heartbeat\n\n: heartbeat\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"No available sellers for model 'deepseek-v4.1-flash-1017' (5 offer(s) skipped)\"}}\n\n",
-        Verdict::NoSellers
+        Prefix::Rejection(Verdict::NoSellers)
     )]
     #[case::no_sellers_without_heartbeats(
-        b"data: {\"error\":{\"message\":\"No available sellers for model 'x'\"}}\n",
-        Verdict::NoSellers
+        b"data: {\"error\":{\"message\":\"No available sellers for model 'x'\"}}\n\n",
+        Prefix::Rejection(Verdict::NoSellers)
     )]
     #[case::message_start(
         b": heartbeat\n\nevent: message_start\ndata: {\"type\":\"message_start\"}\n\n",
-        Verdict::Pass
+        Prefix::Pass
     )]
     #[case::rejected_content_in_stream(
-        b"data: {\"detail\":[{\"type\":\"string_type\",\"loc\":[\"body\",\"messages\",19,\"user\",\"content\",\"str\"],\"msg\":\"Input should be a valid string\"}]}\n",
-        Verdict::RejectedContent
+        b"data: {\"detail\":[{\"type\":\"string_type\",\"loc\":[\"body\",\"messages\",19,\"user\",\"content\",\"str\"],\"msg\":\"Input should be a valid string\"}]}\n\n",
+        Prefix::Rejection(Verdict::RejectedContent)
     )]
     #[case::rejected_content_as_error_event(
-        b"event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"[{'type': 'string_type', 'msg': 'Input should be a valid string'}]\"}}\n",
-        Verdict::RejectedContent
+        b"event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"[{'type': 'string_type', 'msg': 'Input should be a valid string'}]\"}}\n\n",
+        Prefix::Rejection(Verdict::RejectedContent)
     )]
     #[case::rejected_without_reason_in_stream(
-        b"data: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"upstream rejected the request (HTTP 422 Unprocessable Entity) without a reason\"}}\n",
-        Verdict::RejectedWithoutReason
+        b"data: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"upstream rejected the request (HTTP 422 Unprocessable Entity) without a reason\"}}\n\n",
+        Prefix::Rejection(Verdict::RejectedWithoutReason)
     )]
     #[case::rejected_without_reason_with_support_note(
-        b"event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"upstream rejected the request (HTTP 422 Unprocessable Entity) without a reason. Unusual bug? Email support\"}}\n",
-        Verdict::RejectedWithoutReason
+        b"event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"upstream rejected the request (HTTP 422 Unprocessable Entity) without a reason. Unusual bug? Email support\"}}\n\n",
+        Prefix::Rejection(Verdict::RejectedWithoutReason)
     )]
     #[case::explained_422_is_not_retried(
-        b"data: {\"type\":\"error\",\"error\":{\"message\":\"upstream rejected the request (HTTP 422 Unprocessable Entity): max_tokens too large\"}}\n",
-        Verdict::OtherError
+        b"data: {\"type\":\"error\",\"error\":{\"message\":\"upstream rejected the request (HTTP 422 Unprocessable Entity): max_tokens too large\"}}\n\n",
+        Prefix::Rejection(Verdict::OtherError)
     )]
-    #[case::spaced_ping(b"event: ping\ndata: {\"type\": \"ping\"}\n", Verdict::Pass)]
+    #[case::spaced_ping(b"event: ping\ndata: {\"type\": \"ping\"}\n\n", Prefix::Pass)]
     #[case::spaced_error(
-        b"data: {\"type\": \"error\", \"error\": {\"type\": \"overloaded_error\"}}\n",
-        Verdict::OtherError
+        b"data: {\"type\": \"error\", \"error\": {\"type\": \"overloaded_error\"}}\n\n",
+        Prefix::Rejection(Verdict::OtherError)
     )]
-    #[case::unrecognised(b"data: {\"detail\":\"something new\"}\n", Verdict::Unrecognised)]
+    #[case::unrecognised(
+        b"data: {\"detail\":\"something new\"}\n\n",
+        Prefix::Rejection(Verdict::Unrecognised)
+    )]
     #[case::other_error(
         b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n",
-        Verdict::OtherError
+        Prefix::Rejection(Verdict::OtherError)
     )]
     #[case::content_mentioning_error_is_not_an_error(
-        b"data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"the \\\"error\\\" field\"}}\n",
-        Verdict::Unrecognised
+        b"data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"the \\\"error\\\" field\"}}\n\n",
+        Prefix::Rejection(Verdict::Unrecognised)
     )]
     #[case::later_no_sellers_is_not_first_event(
         b"data: {\"type\":\"message_start\"}\n\ndata: No available sellers\n\n",
-        Verdict::Pass
+        Prefix::Pass
     )]
-    fn classifies_stream_prefix(#[case] prefix: &[u8], #[case] expected: Verdict) {
+    fn classifies_stream_prefix(#[case] prefix: &[u8], #[case] expected: Prefix) {
         assert_eq!(classify(prefix), expected);
     }
 
@@ -282,7 +132,7 @@ mod tests {
     fn releases_oversized_undecided_prefix() {
         let prefix = b": heartbeat\n\n".repeat(MAX_HELD_BYTES / 13 + 1);
         assert!(prefix.len() >= MAX_HELD_BYTES);
-        assert_eq!(classify(&prefix), Verdict::Pass);
+        assert_eq!(classify(&prefix), Prefix::Pass);
     }
 
     #[rstest]
@@ -298,21 +148,7 @@ mod tests {
     #[case::delta(b"data: {\"type\":\"content_block_delta\"}\n", false)]
     #[case::bare_word(b"data: {\"text\":\"error\"}\n", false)]
     fn recognises_error_events(#[case] chunk: &[u8], #[case] expected: bool) {
-        assert_eq!(is_error_event(chunk), expected);
-    }
-
-    #[rstest]
-    #[case::fresh(Some(1_000), 1_000, true)]
-    #[case::just_inside(Some(1_000), 1_299, true)]
-    #[case::at_budget(Some(1_000), 1_300, false)]
-    #[case::clock_behind_start(Some(1_000), 900, true)]
-    #[case::start_unknown(None, 1_000, false)]
-    fn honours_retry_budget(
-        #[case] started_at: Option<u64>,
-        #[case] now: u64,
-        #[case] expected: bool,
-    ) {
-        assert_eq!(within_budget(started_at, now, 300), expected);
+        assert_eq!(crate::anthropic_wire::is_error_event(chunk), expected);
     }
 
     #[rstest]
@@ -324,7 +160,7 @@ mod tests {
     #[case::message_spaced_partial(
         b"{\"id\": \"msg_1\", \"type\": \"message\", \"content\": [",
         false,
-        JsonVerdict::Pass
+        JsonVerdict::NeedMore
     )]
     #[case::error_object(b"{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"No available sellers\"}}", true, JsonVerdict::NotAMessage)]
     #[case::bare_error(b"{\"error\":\"upstream failed\"}", true, JsonVerdict::NotAMessage)]
@@ -339,17 +175,39 @@ mod tests {
     }
 
     #[test]
+    fn inspection_failure_cannot_authorize_replay() {
+        let input = format!("{}0{}", "[".repeat(160), "]".repeat(160));
+        let body =
+            format!(r#"{{"type":"message","content":[{{"type":"tool_use","input":{input}}}]}}"#);
+        assert!(body.len() < MAX_HELD_BYTES);
+        assert_eq!(body_kind(body.as_bytes()), BodyKind::Unclassified);
+        assert_eq!(classify_json(body.as_bytes(), true), JsonVerdict::Pass);
+        assert_eq!(body_kind(b"{"), BodyKind::Unclassified);
+    }
+
+    #[test]
+    fn nested_message_cannot_release_an_error_prefix() {
+        let start = br#"{"detail":{"type":"message"},"#;
+        assert_eq!(classify_json(start, false), JsonVerdict::NeedMore);
+        let full = [start.as_slice(), br#""type":"error"}"#].concat();
+        assert_eq!(classify_json(&full, true), JsonVerdict::NotAMessage);
+    }
+
+    #[test]
+    fn only_plain_text_can_use_the_non_json_fallback() {
+        assert_eq!(
+            classify(b"data: No available sellers\n\n"),
+            Prefix::Rejection(Verdict::NoSellers)
+        );
+        assert_eq!(
+            classify(b"data: {\"detail\":\"No available sellers\"}\ndata: junk\n\n"),
+            Prefix::Rejection(Verdict::Unrecognised)
+        );
+    }
+
+    #[test]
     fn releases_oversized_json_prefix() {
         let prefix = vec![b' '; MAX_HELD_BYTES];
         assert_eq!(classify_json(&prefix, false), JsonVerdict::Pass);
-    }
-
-    #[rstest]
-    #[case::rewritten("/anthropic/v1/messages", true)]
-    #[case::beta_query("/anthropic/v1/messages?beta=true", true)]
-    #[case::count_tokens("/anthropic/v1/messages/count_tokens?beta=true", false)]
-    #[case::models("/anthropic/v1/models", false)]
-    fn recognises_messages_path(#[case] path: &str, #[case] expected: bool) {
-        assert_eq!(is_messages_path(path), expected);
     }
 }

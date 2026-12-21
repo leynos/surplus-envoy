@@ -40,6 +40,9 @@ static_resources:
                   virtual_hosts:
                     - name: surplus
                       domains: ["*"]
+                      # Envoy overwrites this on each upstream attempt. The guard
+                      # permits one thinking-mode retry on attempt one only.
+                      include_request_attempt_count: true
                       routes:
                         - match:
                             prefix: "/"
@@ -124,6 +127,13 @@ static_resources:
                     -- `message`, so its quotes arrive escaped (\"reasoning\");
                     -- match the bare words.
                     function envoy_on_response(handle)
+                      local checked = "x-surplus-thinking-checked"
+                      -- Wasm has already applied the one-replay limit. Strip
+                      -- the internal marker even when it rewrote 400 to 503.
+                      if handle:headers():get(checked) then
+                        handle:headers():remove(checked)
+                        return
+                      end
                       if handle:headers():get(":status") ~= "400" then
                         return
                       end
@@ -146,15 +156,13 @@ static_resources:
                         handle:logWarn("retrying Surplus 400 for an unexplained upstream 422")
                         handle:headers():replace(":status", "503")
                       else
-                        handle:logWarn("passing Surplus 400 through: "
-                          .. (handle:headers():get("content-encoding") or "plain")
-                          .. " " .. text:sub(1, 300))
+                        handle:logWarn("passing Surplus 400 through")
                       end
                     end
             # Surplus answers 200 text/event-stream at once and heartbeats
             # while it looks for a seller; when none is free, the first event
             # is a "No available sellers" error, too late for a status retry.
-            # sse-guard holds the 200 headers until the first data line and,
+            # sse-guard holds the 200 headers until the first complete data event and,
             # for that error, rewrites the withheld status to 503 so the 5xx
             # policy retries it. (A local reply from an upstream filter would
             # not be retried.) It stops 300 s after the downstream request

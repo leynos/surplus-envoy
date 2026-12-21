@@ -1,0 +1,84 @@
+# One Messages POST. Only thinking rejections (including a Lua overlap),
+# unrelated permanent invalid input and successful replies are in scope.
+# Each decision samples whole Unix seconds independently. "before" is a
+# backwards jump before request start, "late" is elapsed >= 300 seconds.
+action Init:
+    attempt = 1
+    phase = "receive"
+    released = False
+    response = ""
+    clock = ""
+    marked = False
+    retry = False
+    expired_in_backoff = False
+
+atomic action Release:
+    require phase == "receive" and not released
+    released = True
+
+atomic action Receive:
+    require phase == "receive"
+    if released:
+        response = oneof ["late_error", "success"]
+    else:
+        response = oneof ["http", "overlap", "uninspected_overlap", "held_sse", "wrapped", "invalid", "success"]
+    phase = "wasm"
+
+atomic action Wasm:
+    require phase == "wasm"
+    clock = oneof ["before", "eligible", "late", "missing"]
+    thinking = response not in ["invalid", "success", "uninspected_overlap"]
+    # Inspection may hit the size or time limit. Even then Wasm blocks Lua.
+    marked = response in ["http", "overlap", "uninspected_overlap"]
+    retry = thinking and not released and attempt == 1 and clock == "eligible"
+    phase = "lua"
+
+atomic action Lua:
+    require phase == "lua"
+    if not marked and response in ["overlap", "uninspected_overlap"]:
+        retry = True
+    if retry:
+        phase = "backoff"
+    else:
+        phase = "done"
+
+atomic action Backoff:
+    require phase == "backoff"
+    expired_in_backoff = oneof [True, False]
+    phase = "scheduled"
+
+atomic action StartAttempt:
+    require phase == "scheduled"
+    attempt += 1
+    retry = False
+    marked = False
+    phase = "receive"
+
+atomic action Finish:
+    require phase == "done"
+    pass
+
+# Check the router's input independently of which filter requested replay.
+always assertion RespectDeadline:
+    return not retry or clock == "eligible"
+
+always assertion NoReplayAfterRelease:
+    return not released or (not retry and phase not in ["backoff", "scheduled"])
+
+always assertion PreservePermanentErrors:
+    return not retry or response in ["http", "overlap", "held_sse", "wrapped"]
+
+always assertion Bounded:
+    return attempt <= 2
+
+exists assertion CanRecover:
+    return attempt == 2 and phase == "done" and response == "success"
+
+exists assertion CanPassPersistentError:
+    return attempt == 2 and phase == "done" and response == "overlap"
+
+exists assertion CanStartAfterDeadline:
+    return attempt == 2 and expired_in_backoff
+
+exists assertion CanPassUninspected:
+    return attempt == 1 and phase == "done" and response == "uninspected_overlap"

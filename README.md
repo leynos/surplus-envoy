@@ -28,6 +28,11 @@ and up to 20 retries, about four and a half minutes on average:
 - **List-form message content**: a `400` with `string_type` and
   `Input should be a valid string`, from a backend that accepts a message's
   `content` only as a plain string.
+- **Thinking history rejection**: one retry for the specific
+  `invalid_request_error` saying that `reasoning_content` must be passed
+  back in thinking mode. The same tool conversation can succeed unchanged
+  against a different simulated backend. Live logs cannot establish which
+  seller rejected it or whether a real replay will succeed.
 - **No available sellers**: Surplus answers `200 text/event-stream` straight
   away, sends heartbeats while it looks for a seller, and only then reports
   "No available sellers" as the first event. By then the status line has gone,
@@ -36,10 +41,13 @@ and up to 20 retries, about four and a half minutes on average:
   retries once without streaming. Surplus has answered that request with
   `200 application/json` and a body that is not a Message, which Claude Code
   rejects as "body is JSON but not a Message". The filter holds the reply
-  until its body shows `"type":"message"`, and turns a complete body without
-  one, including an empty one, into a `503`.
+  within the inspection limits. An empty body or a parsed JSON value without
+  top-level `"type":"message"` can become a `503` when the retry policy and
+  time budget permit it. A thinking-history rejection on a second attempt
+  passes through. So does a nonempty body the parser cannot read, including
+  deeply nested tool input.
 
-Every other `400`, such as an over-long prompt, still fails immediately.
+An unrelated `400`, such as an over-long prompt, still fails immediately.
 
 ______________________________________________________________________
 
@@ -93,7 +101,8 @@ claude
 ```
 
 Keep supplying your Surplus credentials as you do now: the proxy forwards
-request headers unchanged and does not log them.
+authentication headers unchanged and does not log them. Envoy sets
+`x-envoy-attempt-count` on each upstream attempt.
 
 ### Read the logs
 
@@ -114,19 +123,26 @@ ______________________________________________________________________
   `connect-failure`, `404` and `429`. The cluster allows up to 256 concurrent
   retries, since Envoy's default of 3 left most outage `404`s unretried.
 - **Lua upstream filter**: runs on every attempt before the router's retry
-  decision. It reads only `400` bodies and rewrites the two backend-specific
+  decision. It reads only `400` bodies and rewrites the older backend-specific
   rejections above to `503`, so the `5xx` policy retries them. It asks for
   `identity` encoding so a compressed body cannot hide the match.
 - **`sse-guard` Wasm filter**: for a `200 text/event-stream` response it holds
-  the headers and buffers heartbeats until the first `data:` line. A
-  no-sellers error has its status rewritten to `503`; any other stream is
-  released unchanged and streams as normal. It stops retrying 300 s after the
-  request began, so one more attempt still ends inside Claude Code's
-  ten-minute request timeout. At most 64 KiB is held per stream. For a
-  non-streaming `200 application/json` reply to `POST /v1/messages` it holds
-  the headers until the body shows `"type":"message"`; a complete body
-  without one becomes a `503` within the same budget, and its first 300
-  bytes are logged so new failure shapes can be studied.
+  the headers and buffers heartbeats until the first complete data event. A
+  recognized transient error becomes a `503` before release. At most
+  64 KiB is held by Wasm. On the Messages endpoint the guard also inspects
+  plain `400` responses and non-streaming `200 application/json` replies.
+  Eligible non-Message replies can become a `503` within the retry budget.
+
+### Thinking-mode retries
+
+The proxy can retry the exact missing-`reasoning_content` rejection once on the
+first Messages attempt, before a response is released. When Wasm permits
+fallback, Lua can also retry a `400` that rejects `reasoning` as
+`extra_forbidden`, rejects list-form content or reports an unexplained
+upstream `422`. Other `400` responses pass through. The retry
+preserves the submitted request and can incur an additional billable request. See
+the [user guide](docs/users-guide.md), [0.2 migration note](docs/migrations/0.2.md)
+and [developer guide](docs/developers-guide.md) for details.
 
 ______________________________________________________________________
 
@@ -153,8 +169,6 @@ make all
 `validate` runs Envoy's own config check inside the
 `docker.io/envoyproxy/envoy:v1.39.6` image, the same image the quadlet uses.
 `make all` runs `check-fmt`, `lint`, `test`, `build` and `validate`.
-
-______________________________________________________________________
 
 ## Licence
 

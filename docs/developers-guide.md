@@ -76,9 +76,11 @@ Envoy stats include counters named `surplus.<reason>.<phase>.<decision>` for
 `thinking_history`, `no_sellers`, `rejected_content`, `unexplained_422` and
 `non_message`. Decisions are `retry` or `pass`. Stream outcomes use
 `surplus.stream_outcome.<result>`. Phases and results match the journal. Only
-logs carry request IDs and attempt numbers. The offline test reads counters on
-its own loopback admin listener. The deployed configuration leaves the admin
-interface disabled.
+logs carry request IDs, attempt numbers and the `error_type` of a failed
+stream. `response::ErrorType` limits that value to a short identifier. It stays
+out of the counter names because the seller chooses it. The offline test reads
+counters on its own loopback admin listener. The deployed configuration leaves
+the admin interface disabled.
 
 The Messages virtual host in `surplus-envoy.yaml` sets
 `include_request_attempt_count: true`. The guard reads

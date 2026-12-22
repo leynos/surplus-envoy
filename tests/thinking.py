@@ -18,7 +18,7 @@ from uuid import uuid4
 import yaml
 
 Record: TypeAlias = dict[str, Any]
-Outcomes: TypeAlias = list[tuple[str, str]]
+Outcomes: TypeAlias = list[tuple[str, str, str]]
 Decisions: TypeAlias = list[tuple[str, str, str]]
 Mock: TypeAlias = subprocess.Popen[bytes]
 
@@ -86,6 +86,7 @@ class Scenario:
     attempts: int
     outcome: str | None = None
     decisions: tuple[tuple[str, str], ...] = ()
+    error_type: str = ""
 
 
 SCENARIOS = (
@@ -114,6 +115,7 @@ SCENARIOS = (
         2,
         "error",
         (("held_sse", "retry"), ("held_sse", "pass")),
+        "invalid_request_error",
     ),
     Scenario(
         "escaped",
@@ -132,7 +134,7 @@ SCENARIOS = (
     Scenario(
         "nested", False, 200, 2, decisions=(("http_200", "retry"), ("http_200", "pass"))
     ),
-    Scenario("malformed", True, 200, 1, "error"),
+    Scenario("malformed", True, 200, 1, "error", error_type="<missing>"),
     Scenario("large", False, 400, 1),
     Scenario("invalid", False, 400, 1),
     Scenario(
@@ -157,6 +159,7 @@ SCENARIOS = (
         2,
         "error",
         (("held_sse", "retry"),),
+        "api_error",
     ),
     Scenario(
         "incomplete-once",
@@ -166,7 +169,15 @@ SCENARIOS = (
         "incomplete",
         (("held_sse", "retry"),),
     ),
-    Scenario("late", True, 200, 1, "error", (("released_sse", "pass"),)),
+    Scenario(
+        "late",
+        True,
+        200,
+        1,
+        "error",
+        (("released_sse", "pass"),),
+        "invalid_request_error",
+    ),
 )
 
 EXPECTED_BODIES = {
@@ -499,7 +510,7 @@ def exercise(proxy: int, seller: int) -> tuple[Outcomes, Decisions]:
             (phase, decision, observed_id) for phase, decision in scenario.decisions
         )
         if scenario.outcome:
-            outcomes.append((scenario.outcome, observed_id))
+            outcomes.append((scenario.outcome, scenario.error_type, observed_id))
     return outcomes, decisions
 
 
@@ -641,6 +652,7 @@ def _assert_diagnostics(
         "signature leaked into logs"
     )
     assert b"private-marker" not in logs, "private marker leaked into logs"
+    assert b"synthetic seller error" not in logs, "error message leaked into logs"
     assert b"reasoning_content" not in logs, "reasoning field leaked into logs"
     assert b"Surplus stream failed after release" not in logs, (
         "misleading released stream warning"
@@ -654,15 +666,16 @@ def _assert_diagnostics(
     assert Counter(logged_decisions) == Counter(expected_decisions), (
         f"expected decisions {expected_decisions}, got {logged_decisions}"
     )
-    stream_pattern = rb"Surplus stream_outcome result=(complete|error|incomplete) request_id=([0-9a-f-]{36})"
+    stream_pattern = rb"Surplus stream_outcome result=(complete|error|incomplete)(?: error_type=(\S+))? request_id=([0-9a-f-]{36})"
     logged_outcomes = re.findall(stream_pattern, logs)
     expected_outcomes = [
-        (result.encode(), request_id.encode()) for result, request_id in outcomes
+        (result.encode(), error_type.encode(), request_id.encode())
+        for result, error_type, request_id in outcomes
     ]
     assert Counter(logged_outcomes) == Counter(expected_outcomes), (
         f"expected outcomes {expected_outcomes}, got {logged_outcomes}"
     )
-    assert len({request_id for _, request_id in logged_outcomes}) == len(outcomes), (
+    assert len({request_id for _, _, request_id in logged_outcomes}) == len(outcomes), (
         "duplicate stream outcome for a request"
     )
 
@@ -679,7 +692,7 @@ def _check_counters(admin: int, decisions: Decisions, outcomes: Outcomes) -> Non
         f"surplus.thinking_history.{phase}.{decision}"
         for phase, decision, _ in decisions
     )
-    expected.update(f"surplus.stream_outcome.{result}" for result, _ in outcomes)
+    expected.update(f"surplus.stream_outcome.{result}" for result, _, _ in outcomes)
     for name, value in expected.items():
         observed = [
             entry["value"] for entry in stats if entry.get("name", "").endswith(name)

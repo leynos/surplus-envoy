@@ -1,6 +1,7 @@
 //! Map a bounded decision to its metric and log fields without host access.
 use crate::thinking::{Decision, Phase};
 
+use crate::stream_observer::Observation;
 use crate::stream_policy::{Reason, Warning};
 
 pub fn warning(value: Warning) -> &'static str {
@@ -9,6 +10,20 @@ pub fn warning(value: Warning) -> &'static str {
         Warning::OtherError => "passing stream error through",
         Warning::Unrecognised => "passing unrecognised event through",
     }
+}
+
+/// Journal fields for a released stream, naming the error type if it failed.
+pub fn outcome(report: &Observation) -> String {
+    let result = report.outcome.as_str();
+    report.error_type.as_ref().map_or_else(
+        || format!("stream_outcome result={result}"),
+        |kind| {
+            format!(
+                "stream_outcome result={result} error_type={}",
+                kind.as_str()
+            )
+        },
+    )
 }
 
 pub fn fields(reason: Reason, phase: Phase, decision: Decision) -> Option<(String, String)> {
@@ -50,6 +65,22 @@ mod tests {
         ]
         .map(warning);
         assert_eq!(std::collections::BTreeSet::from(messages).len(), 3);
+    }
+
+    #[rstest::rstest]
+    #[case::error(
+        "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n",
+        "stream_outcome result=error error_type=overloaded_error"
+    )]
+    #[case::complete(
+        "data: {\"type\":\"message_stop\"}\n\n",
+        "stream_outcome result=complete"
+    )]
+    fn only_errors_name_a_type(#[case] wire: &str, #[case] expected: &str) {
+        let report = crate::stream_observer::StreamObserver::default()
+            .push(wire.as_bytes())
+            .unwrap();
+        assert_eq!(outcome(&report), expected);
     }
 
     #[test]

@@ -56,16 +56,16 @@ pub enum ErrorType {
 /// Longest `error.type` to log. Known Anthropic types are far shorter.
 const MAX_ERROR_TYPE_BYTES: usize = 48;
 
+fn is_short_identifier(name: &str) -> bool {
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    (1..=MAX_ERROR_TYPE_BYTES).contains(&name.len()) && name.bytes().all(is_word)
+}
+
 impl ErrorType {
     pub(crate) fn from_wire(name: Option<&str>) -> Self {
         match name {
             None => Self::Missing,
-            Some(name)
-                if (1..=MAX_ERROR_TYPE_BYTES).contains(&name.len())
-                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
-            {
-                Self::Identifier(name.to_owned())
-            }
+            Some(name) if is_short_identifier(name) => Self::Identifier(name.to_owned()),
             Some(_) => Self::Redacted,
         }
     }

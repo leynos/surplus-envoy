@@ -1,4 +1,5 @@
-//! Map a bounded decision to its metric and log fields without host access.
+//! Map a bounded decision to its metric and log fields, and a released stream
+//! outcome to its log fields, without host access.
 use crate::thinking::{Decision, Phase};
 
 use crate::stream_observer::Observation;
@@ -79,7 +80,7 @@ mod tests {
     fn only_errors_name_a_type(#[case] wire: &str, #[case] expected: &str) {
         let report = crate::stream_observer::StreamObserver::default()
             .push(wire.as_bytes())
-            .unwrap();
+            .expect("a terminal event should end observation");
         assert_eq!(outcome(&report), expected);
     }
 

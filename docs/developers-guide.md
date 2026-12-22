@@ -107,6 +107,7 @@ modules compute actions and telemetry fields without Envoy host calls.
   prefix may be observed again after release.
   `anthropic_wire::classify_prefix` is re-exported as `classify` and owns
   prefix classification. `anthropic_wire::body_kind` handles JSON bodies.
+  `anthropic_wire::error_type` reads the type from an error event.
   The `response` module owns the decoded facts. `Prefix` distinguishes waiting and
   passing from a rejection `Verdict`.
 - `buffering::Hold` checks inspection limits. `stream_policy::route_headers`

@@ -212,15 +212,29 @@ mod tests {
     fn error_after_release_reports_only_its_type(#[case] data: &str, #[case] logged: &str) {
         let wire =
             format!("data: {{\"type\":\"message_start\"}}\n\nevent: error\ndata: {data}\n\n");
-        let report = StreamObserver::default().push(wire.as_bytes()).unwrap();
+        let report = StreamObserver::default()
+            .push(wire.as_bytes())
+            .expect("an error event should end observation");
         assert_eq!(report.outcome, StreamOutcome::Error);
-        assert_eq!(report.error_type.unwrap().as_str(), logged);
+        let error_type = report
+            .error_type
+            .expect("an error outcome should carry an error type");
+        assert_eq!(error_type.as_str(), logged);
     }
 
+    /// The decoder keeps the first data line of an oversized event, so that
+    /// line alone must not supply the type.
     #[test]
-    fn oversized_error_has_no_readable_type() {
-        let wire = format!("event: error\ndata: {}\n\n", "x".repeat(MAX_LINE_BYTES + 1));
-        let report = StreamObserver::default().push(wire.as_bytes()).unwrap();
+    fn oversized_error_does_not_report_a_type_from_its_kept_data() {
+        let wire = format!(
+            "event: error\ndata: {}\ndata: {}\n\n",
+            r#"{"type":"error","error":{"type":"api_error"}}"#,
+            "x".repeat(MAX_LINE_BYTES + 1)
+        );
+        let report = StreamObserver::default()
+            .push(wire.as_bytes())
+            .expect("an oversized error event should still end observation");
+        assert_eq!(report.outcome, StreamOutcome::Error);
         assert_eq!(report.error_type, Some(ErrorType::Missing));
     }
 

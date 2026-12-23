@@ -118,6 +118,9 @@ modules compute actions and telemetry fields without Envoy host calls.
   A parse failure yields `BodyKind::Unclassified`. The guard passes it
   through. `stream_policy::suppress_fallback` chooses whether to mark the
   rejection so that Lua cannot retry it.
+- `stream_observer::Observation` carries the outcome of a released stream. Its
+  `error_type` is set only when the outcome is an error. `diagnostic::outcome`
+  formats an observation for the journal without Envoy host calls.
 - `telemetry::Correlation` records decisions and outcomes with attempt and
   request identifiers. The released-stream sink can only return observations.
   It cannot rewrite a response.

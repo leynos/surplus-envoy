@@ -45,6 +45,9 @@ ASCII letters, digits or underscores. Otherwise the field reads `<redacted>`.
 It reads `<missing>` when the event has no readable `error.type` string. The
 error message is never logged.
 
+The field sits between `result=error` and `request_id=`, so scripts that match
+those two together must allow for it.
+
 Apart from `error_type`, warnings contain no response text. The access record
 provides the actual attempt count. Local tests use synthetic sellers and cannot
 establish billing behaviour at a provider.

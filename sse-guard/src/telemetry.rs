@@ -1,7 +1,7 @@
 //! Publish bounded Envoy counters and correlated diagnostics. The released
 //! stream sink owns only observation state and cannot rewrite the response.
 
-use crate::stream_observer::StreamOutcome;
+use crate::stream_observer::{Observation, StreamOutcome};
 use crate::thinking::{Decision, Phase};
 use proxy_wasm::{
     hostcalls,
@@ -63,14 +63,17 @@ impl Correlation {
             self.warn(&message);
         }
     }
-    pub fn record_outcome(&self, outcome: StreamOutcome) {
-        let result = outcome.as_str();
+
+    /// The error type stays out of the metric name: the seller chooses it,
+    /// so it could create any number of counters.
+    pub fn record_outcome(&self, report: &Observation) {
+        let result = report.outcome.as_str();
         count(format!("surplus.stream_outcome.{result}"));
-        let level = if outcome == StreamOutcome::Complete {
+        let level = if report.outcome == StreamOutcome::Complete {
             LogLevel::Info
         } else {
             LogLevel::Warn
         };
-        self.log(level, &format!("stream_outcome result={result}"));
+        self.log(level, &crate::diagnostic::outcome(report));
     }
 }

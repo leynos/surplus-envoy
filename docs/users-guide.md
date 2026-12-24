@@ -33,9 +33,24 @@ an error event was observed, and `incomplete` means the stream ended without
 either. These are observed protocol outcomes. They do not prove delivery to
 the client or establish provider billing.
 
-Warnings contain no response excerpts. The access record provides the actual
-attempt count. Local tests use synthetic sellers and cannot establish billing
-behaviour at a provider.
+An `error` outcome also carries `error_type`, the event's `error.type` value,
+such as `overloaded_error` or `api_error`:
+
+```plaintext
+Surplus stream_outcome result=error error_type=api_error request_id=… attempt=1
+```
+
+The seller chooses this value, so the proxy logs it only when it is 1 to 48
+ASCII letters, digits or underscores. Otherwise the field reads `<redacted>`.
+It reads `<missing>` when the event has no readable `error.type` string. The
+error message is never logged.
+
+The field sits between `result=error` and `request_id=`, so scripts that match
+those two together must allow for it.
+
+Apart from `error_type`, warnings contain no response text. The access record
+provides the actual attempt count. Local tests use synthetic sellers and cannot
+establish billing behaviour at a provider.
 
 Wasm passes through a Messages 400 if its inspection exceeds 64 KiB or
 the hold deadline. This also suppresses legacy fallback retries. After

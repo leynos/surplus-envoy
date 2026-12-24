@@ -3,7 +3,7 @@
 //! The prefix classifier and released-stream observer share thinking_envelope.
 
 use crate::buffering::MAX_HELD_BYTES;
-use crate::response::{BodyKind, EventKind, Prefix, Verdict, classify_event};
+use crate::response::{BodyKind, ErrorType, EventKind, Prefix, Verdict, classify_event};
 
 /// Text that marks a stream which failed before any seller produced output.
 const NO_SELLERS: &[u8] = b"No available sellers";
@@ -105,6 +105,16 @@ pub(crate) fn decode_event(event: &crate::sse::Event) -> EventKind {
         }
         Err(_) => EventKind::Other,
     }
+}
+
+/// Read the loggable `error.type` from an event already known to be an error.
+pub(crate) fn error_type(event: &crate::sse::Event) -> ErrorType {
+    let value = if event.oversized {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&event.data).unwrap_or_default()
+    };
+    ErrorType::from_wire(value["error"]["type"].as_str())
 }
 
 /// Classify the buffered start of an event stream.

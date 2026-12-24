@@ -1,9 +1,10 @@
 //! Bounded observation of a response stream after Envoy has released it.
 //! The Wasm stream sink correlates a complete, error or incomplete outcome
-//! with a request ID. It logs no response excerpts.
+//! with a request ID. The only response text it keeps is an error type that
+//! passes `ErrorType`'s identifier check.
 
-use crate::anthropic_wire::decode_event;
-use crate::response::EventKind;
+use crate::anthropic_wire::{decode_event, error_type};
+use crate::response::{ErrorType, EventKind};
 
 #[cfg(test)]
 const MAX_LINE_BYTES: usize = crate::buffering::MAX_HELD_BYTES;
@@ -29,10 +30,22 @@ impl StreamOutcome {
 }
 
 /// One terminal observation, with the specific rejection retained for logging.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Observation {
     pub outcome: StreamOutcome,
+    /// Set for `StreamOutcome::Error` only.
+    pub error_type: Option<ErrorType>,
     pub thinking_history: bool,
+}
+
+impl Observation {
+    const fn without_error(outcome: StreamOutcome) -> Self {
+        Self {
+            outcome,
+            error_type: None,
+            thinking_history: false,
+        }
+    }
 }
 
 /// Consume framed events without holding the downstream response.
@@ -56,39 +69,33 @@ impl StreamObserver {
             .iter()
             .filter_map(|&b| self.decoder.accept(b))
             .find_map(terminal)
-            .map(|(outcome, thinking)| {
-                self.finished = true;
-                Observation {
-                    outcome,
-                    thinking_history: thinking,
-                }
-            })
+            .inspect(|_| self.finished = true)
     }
 
     pub fn finish(&mut self) -> Option<Observation> {
-        (!self.finished).then(|| self.complete(StreamOutcome::Incomplete, false))
+        if self.finished {
+            return None;
+        }
+        self.finished = true;
+        Some(Observation::without_error(StreamOutcome::Incomplete))
     }
 
     #[cfg(test)]
     fn retained_bytes(&self) -> usize {
         self.decoder.retained_bytes()
     }
-
-    fn complete(&mut self, outcome: StreamOutcome, thinking_history: bool) -> Observation {
-        self.finished = true;
-        Observation {
-            outcome,
-            thinking_history,
-        }
-    }
 }
 
-fn terminal(event: crate::sse::Event) -> Option<(StreamOutcome, bool)> {
+fn terminal(event: crate::sse::Event) -> Option<Observation> {
     let kind = decode_event(&event);
     if event.error || matches!(kind, EventKind::Error | EventKind::Thinking) {
-        return Some((StreamOutcome::Error, kind == EventKind::Thinking));
+        return Some(Observation {
+            outcome: StreamOutcome::Error,
+            error_type: Some(error_type(&event)),
+            thinking_history: kind == EventKind::Thinking,
+        });
     }
-    (kind == EventKind::Stop).then_some((StreamOutcome::Complete, false))
+    (kind == EventKind::Stop).then(|| Observation::without_error(StreamOutcome::Complete))
 }
 
 /// Suppress duplicate rejection diagnostics without changing the outcome.
@@ -140,10 +147,7 @@ mod tests {
         }
         assert_eq!(
             actual,
-            Some(Observation {
-                outcome: StreamOutcome::Complete,
-                thinking_history: false,
-            })
+            Some(Observation::without_error(StreamOutcome::Complete))
         );
         assert_eq!(observer.finish(), None);
     }
@@ -162,10 +166,7 @@ mod tests {
         assert_eq!(observer.push(wire.as_bytes()), None);
         assert_eq!(
             observer.finish(),
-            Some(Observation {
-                outcome: StreamOutcome::Incomplete,
-                thinking_history: false
-            })
+            Some(Observation::without_error(StreamOutcome::Incomplete))
         );
         assert_eq!(observer.finish(), None);
     }
@@ -191,9 +192,50 @@ mod tests {
             actual,
             Some(Observation {
                 outcome: StreamOutcome::Error,
+                error_type: Some(ErrorType::Identifier("invalid_request_error".into())),
                 thinking_history: true,
             })
         );
+    }
+
+    #[rstest::rstest]
+    #[case::typed(
+        r#"{"type":"error","error":{"type":"api_error","message":"secret"}}"#,
+        "api_error"
+    )]
+    #[case::prose(r#"{"type":"error","error":{"type":"some secret"}}"#, "<redacted>")]
+    #[case::untyped(r#"{"type":"error","error":{"message":"secret"}}"#, "<missing>")]
+    #[case::string_error(r#"{"type":"error","error":"secret"}"#, "<missing>")]
+    #[case::not_a_string(r#"{"type":"error","error":{"type":500}}"#, "<missing>")]
+    #[case::plain_text("secret", "<missing>")]
+    #[case::malformed(r#"{"error":{"type":"api_error""#, "<missing>")]
+    fn error_after_release_reports_only_its_type(#[case] data: &str, #[case] logged: &str) {
+        let wire =
+            format!("data: {{\"type\":\"message_start\"}}\n\nevent: error\ndata: {data}\n\n");
+        let report = StreamObserver::default()
+            .push(wire.as_bytes())
+            .expect("an error event should end observation");
+        assert_eq!(report.outcome, StreamOutcome::Error);
+        let error_type = report
+            .error_type
+            .expect("an error outcome should carry an error type");
+        assert_eq!(error_type.as_str(), logged);
+    }
+
+    /// The decoder keeps the first data line of an oversized event, so that
+    /// line alone must not supply the type.
+    #[test]
+    fn oversized_error_does_not_report_a_type_from_its_kept_data() {
+        let wire = format!(
+            "event: error\ndata: {}\ndata: {}\n\n",
+            r#"{"type":"error","error":{"type":"api_error"}}"#,
+            "x".repeat(MAX_LINE_BYTES + 1)
+        );
+        let report = StreamObserver::default()
+            .push(wire.as_bytes())
+            .expect("an oversized error event should still end observation");
+        assert_eq!(report.outcome, StreamOutcome::Error);
+        assert_eq!(report.error_type, Some(ErrorType::Missing));
     }
 
     #[rstest::rstest]
@@ -212,10 +254,7 @@ mod tests {
         assert!(observer.retained_bytes() <= MAX_LINE_BYTES);
         assert_eq!(
             observer.push(b"\n\ndata: {\"type\":\"message_stop\"}\n\n"),
-            Some(Observation {
-                outcome: StreamOutcome::Complete,
-                thinking_history: false,
-            })
+            Some(Observation::without_error(StreamOutcome::Complete))
         );
     }
 }

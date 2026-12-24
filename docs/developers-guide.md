@@ -76,9 +76,11 @@ Envoy stats include counters named `surplus.<reason>.<phase>.<decision>` for
 `thinking_history`, `no_sellers`, `rejected_content`, `unexplained_422` and
 `non_message`. Decisions are `retry` or `pass`. Stream outcomes use
 `surplus.stream_outcome.<result>`. Phases and results match the journal. Only
-logs carry request IDs and attempt numbers. The offline test reads counters on
-its own loopback admin listener. The deployed configuration leaves the admin
-interface disabled.
+logs carry request IDs, attempt numbers and the `error_type` of a failed
+stream. `response::ErrorType` limits that value to a short identifier. It stays
+out of the counter names because the seller chooses it. The offline test reads
+counters on its own loopback admin listener. The deployed configuration leaves
+the admin interface disabled.
 
 The Messages virtual host in `surplus-envoy.yaml` sets
 `include_request_attempt_count: true`. The guard reads
@@ -105,6 +107,7 @@ modules compute actions and telemetry fields without Envoy host calls.
   prefix may be observed again after release.
   `anthropic_wire::classify_prefix` is re-exported as `classify` and owns
   prefix classification. `anthropic_wire::body_kind` handles JSON bodies.
+  `anthropic_wire::error_type` reads the type from an error event.
   The `response` module owns the decoded facts. `Prefix` distinguishes waiting and
   passing from a rejection `Verdict`.
 - `buffering::Hold` checks inspection limits. `stream_policy::route_headers`
@@ -115,6 +118,9 @@ modules compute actions and telemetry fields without Envoy host calls.
   A parse failure yields `BodyKind::Unclassified`. The guard passes it
   through. `stream_policy::suppress_fallback` chooses whether to mark the
   rejection so that Lua cannot retry it.
+- `stream_observer::Observation` carries the outcome of a released stream. Its
+  `error_type` is set only when the outcome is an error. `diagnostic::outcome`
+  formats an observation for the journal without Envoy host calls.
 - `telemetry::Correlation` records decisions and outcomes with attempt and
   request identifiers. The released-stream sink can only return observations.
   It cannot rewrite a response.

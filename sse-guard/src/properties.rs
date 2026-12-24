@@ -4,6 +4,7 @@
 use crate::{
     anthropic_wire::{thinking_error, valid_id},
     classify::{MAX_HELD_BYTES, Prefix, classify},
+    response::ErrorType,
     stream_observer::{Observation, StreamObserver},
 };
 use proptest::prelude::*;
@@ -20,6 +21,17 @@ fn observations(parts: impl Iterator<Item = impl AsRef<[u8]>>) -> Vec<Observatio
 
 fn valid_ids() -> impl Strategy<Value = String> {
     "[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}"
+}
+
+/// Arbitrary text, identifiers either side of the length limit, and
+/// identifiers spoiled by one other character.
+fn error_type_names() -> impl Strategy<Value = String> {
+    prop_oneof![
+        ".{0,80}",
+        "[0-9A-Za-z_]{1,48}",
+        "[0-9A-Za-z_]{46,51}",
+        "[0-9A-Za-z_]{0,20}[^0-9A-Za-z_][0-9A-Za-z_]{0,20}",
+    ]
 }
 
 fn is_hex_id(value: &str) -> bool {
@@ -64,6 +76,20 @@ proptest! {
             *other.pointer_mut(path).unwrap()=json!(format!("!{mutation}"));
             prop_assert!(!thinking_error(other.to_string().as_bytes()));
         }
+    }
+
+    #[test]
+    fn only_short_words_are_logged_as_error_types(name in error_type_names()) {
+        let word = name.chars().all(|c| matches!(c, '0'..='9' | 'A'..='Z' | 'a'..='z' | '_'));
+        let expected = if word && !name.is_empty() && name.len() <= 48 {
+            ErrorType::Identifier(name.clone())
+        } else {
+            ErrorType::Redacted
+        };
+        let actual = ErrorType::from_wire(Some(&name));
+        prop_assert_eq!(&actual, &expected);
+        let logged = if expected == ErrorType::Redacted { "<redacted>" } else { &name };
+        prop_assert_eq!(actual.as_str(), logged);
     }
 
     #[test]

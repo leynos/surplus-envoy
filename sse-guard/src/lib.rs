@@ -17,7 +17,8 @@
 //!
 //! An exact thinking-history rejection on a Messages request gets at most
 //! one replay, whether it arrives as HTTP 400 or a held first SSE event.
-//! Released SSE bodies are observed only for redacted diagnostics.
+//! Released SSE bodies are observed only for redacted diagnostics, which
+//! name an error's type but never its message.
 //!
 //! Holding headers while reading the body needs the Wasm filter's
 //! `allow_on_headers_stop_iteration: true`; without it Envoy turns the
@@ -181,7 +182,7 @@ mod filter {
                     break;
                 };
                 if let Some(report) = sink.push(&chunk) {
-                    self.record_report(report);
+                    self.record_report(&report);
                     return;
                 }
                 offset += chunk.len();
@@ -197,7 +198,7 @@ mod filter {
             }
         }
 
-        fn record_report(&self, report: Observation) {
+        fn record_report(&self, report: &Observation) {
             if report.thinking_history {
                 self.context.record_decision(
                     Reason::Thinking,
@@ -205,12 +206,12 @@ mod filter {
                     Decision::Pass,
                 );
             }
-            self.context.record_outcome(report.outcome);
+            self.context.record_outcome(report);
         }
 
         fn finish_stream(&mut self) {
             if let Some(report) = self.stream.as_mut().and_then(StreamSink::finish) {
-                self.record_report(report);
+                self.record_report(&report);
             }
         }
 

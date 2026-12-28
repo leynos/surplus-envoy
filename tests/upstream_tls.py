@@ -1,4 +1,10 @@
-"""Exercise the Surplus cluster against loopback-only TLS servers."""
+"""Exercise the Surplus cluster against loopback-only TLS servers.
+
+Detect regressions in certificate validation, SNI and TLS negotiation without
+contacting the live upstream. From the repository root, run ``make build``
+then ``python3 -I tests/upstream_tls.py`` with Podman, OpenSSL and PyYAML
+installed. Each case prints its fixture and HTTP status.
+"""
 
 import http.client
 import shutil
@@ -20,13 +26,31 @@ LOCAL = "127.0.0.1"
 
 
 class Models(BaseHTTPRequestHandler):
+    """Serve the upstream models route for the loopback HTTPS fixture."""
+
     def do_GET(self) -> None:
+        """Return 200 for the rewritten models path and 404 otherwise."""
         self.send_response(200 if self.path == "/anthropic/v1/models" else 404)
         self.end_headers()
 
 
 def certificate(folder: Path, key: str, host: str) -> ssl.SSLContext:
-    """Create a self-signed fixture with a DNS SAN."""
+    """Create a self-signed fixture with a DNS SAN.
+
+    Parameters
+    ----------
+    folder : Path
+        Directory for the generated certificate and private key.
+    key : str
+        OpenSSL curve name or RSA key specification.
+    host : str
+        DNS name to include in the certificate.
+
+    Returns
+    -------
+    ssl.SSLContext
+        Server context loaded with the fixture identity.
+    """
     cert = folder / "cert.pem"
     private = folder / "key.pem"
     options = (
@@ -62,7 +86,23 @@ def certificate(folder: Path, key: str, host: str) -> ssl.SSLContext:
 
 
 def configure(folder: Path, upstream: int, trusted: bool) -> int:
-    """Keep the real transport policy, replacing only the test trust anchor."""
+    """Stage the proxy and filter for a single loopback request without retries.
+
+    Parameters
+    ----------
+    folder : Path
+        Fixture directory for the container mounts.
+    upstream : int
+        Port of the loopback HTTPS server.
+    trusted : bool
+        Use the fixture certificate as the trust anchor when true.
+        Otherwise retain the system trust store.
+
+    Returns
+    -------
+    int
+        Loopback listener port selected for Envoy.
+    """
     config = yaml.safe_load((ROOT / "surplus-envoy.yaml").read_text())
     resources = config["static_resources"]
     (listener,) = resources["listeners"]
@@ -95,6 +135,23 @@ def configure(folder: Path, upstream: int, trusted: bool) -> int:
 
 
 def probe(port: int) -> int:
+    """Wait for Envoy to accept connections and request the models route.
+
+    Parameters
+    ----------
+    port : int
+        Loopback port of the proxy.
+
+    Returns
+    -------
+    int
+        HTTP response status.
+
+    Raises
+    ------
+    RuntimeError
+        If the listener refuses all connection attempts.
+    """
     for _ in range(100):
         with closing(http.client.HTTPConnection(LOCAL, port, timeout=5)) as client:
             try:
@@ -110,6 +167,25 @@ def probe(port: int) -> int:
 def exercise(
     key: str, version: ssl.TLSVersion, host: str = HOST, trusted: bool = True
 ) -> None:
+    """Check SNI and the proxy response for one certificate and TLS version.
+
+    Parameters
+    ----------
+    key : str
+        OpenSSL curve name or RSA key specification.
+    version : ssl.TLSVersion
+        Only protocol version offered by the fixture.
+    host : str, optional
+        Certificate DNS name, defaulting to the expected upstream name.
+    trusted : bool, optional
+        Whether Envoy should trust the fixture certificate, true by default.
+
+    Raises
+    ------
+    AssertionError
+        If SNI, HTTP status or certificate failure diagnostics differ from
+        the expected outcome.
+    """
     with tempfile.TemporaryDirectory() as tmp, HTTPServer((LOCAL, 0), Models) as server:
         folder = Path(tmp)
         context = certificate(folder, key, host)
@@ -129,9 +205,9 @@ def exercise(
                     "--network",
                     "host",
                     "-v",
-                    f"{folder}/envoy.yaml:/etc/envoy/envoy.yaml:ro,Z",
+                    f"{folder / 'envoy.yaml'}:/etc/envoy/envoy.yaml:ro,Z",
                     "-v",
-                    f"{folder}/sse_guard.wasm:/etc/envoy/sse_guard.wasm:ro,Z",
+                    f"{folder / 'sse_guard.wasm'}:/etc/envoy/sse_guard.wasm:ro,Z",
                     "docker.io/envoyproxy/envoy:v1.39.6",
                     "-c",
                     "/etc/envoy/envoy.yaml",
@@ -149,7 +225,7 @@ def exercise(
                     logs = subprocess.check_output(
                         ["podman", "logs", container], stderr=subprocess.STDOUT
                     )
-                    assert b"CERTIFICATE_VERIFY_FAILED" in logs
+                    assert b"CERTIFICATE_VERIFY_FAILED" in logs, logs
             finally:
                 subprocess.run(
                     ["podman", "rm", "-f", container],

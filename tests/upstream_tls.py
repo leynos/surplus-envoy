@@ -4,6 +4,13 @@ Detect regressions in certificate validation, SNI and TLS negotiation without
 contacting the live upstream. From the repository root, run ``make build``
 then ``python3 -I tests/upstream_tls.py`` with Podman, OpenSSL and PyYAML
 installed. Each case prints its fixture and HTTP status.
+
+Each case generates a self-signed certificate for a loopback HTTPS server.
+Podman starts Envoy with a temporary copy of ``surplus-envoy.yaml`` pointing
+at that server and the built ``sse_guard.wasm`` filter. The probe checks SNI
+and expects HTTP 200 for a trusted name match. A wrong name or untrusted
+certificate must yield HTTP 503 with ``CERTIFICATE_VERIFY_FAILED`` in the logs.
+See the upstream TLS cases in ``docs/developers-guide.md``.
 """
 
 import http.client

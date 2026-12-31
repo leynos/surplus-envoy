@@ -1,4 +1,4 @@
-.PHONY: all build test lint fmt check-fmt validate clean
+.PHONY: all build test lint yamllint fmt check-fmt validate clean
 
 CARGO ?= cargo
 PODMAN ?= podman
@@ -14,7 +14,7 @@ build: ## Build the sse-guard Wasm filter
 test: ## Run the classifier unit tests
 	cd $(CRATE) && $(CARGO) test
 
-lint: ## Lint the host and Wasm builds
+lint: yamllint ## Lint the YAML files and the host and Wasm builds
 	cd $(CRATE) && $(CARGO) clippy --all-targets -- -D warnings
 	cd $(CRATE) && $(CARGO) clippy --target wasm32-wasip1 --release -- -D warnings
 
@@ -32,3 +32,11 @@ validate: build ## Validate surplus-envoy.yaml with the built filter
 
 clean:
 	cd $(CRATE) && $(CARGO) clean
+
+YAMLLINT ?= yamllint
+
+# yamllint reads `.yamllint.yml`, which extends `.yamllint-estate.yml`, and
+# resolves that path against the working directory, so it runs from the root.
+yamllint: ## Lint every tracked YAML file strictly
+	git ls-files --cached -- '*.yml' '*.yaml' >/dev/null
+	git ls-files -z '*.yml' '*.yaml' | xargs -0 -r $(YAMLLINT) --strict --

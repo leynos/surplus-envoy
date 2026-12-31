@@ -208,5 +208,3 @@ static_resources:
                 - san_type: DNS
                   matcher:
                     exact: api.surplusintelligence.ai
-
-

@@ -22,5 +22,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install the YAML lint tools
+        uses: leynos/shared-actions/.github/actions/install-yaml-lint@66f936f1cafbddc24cb19587aebdc7f4c8dbd555
+
+      - name: Lint the YAML files and workflows
+        run: make yamllint actionlint
+
       - name: Test
         run: make test

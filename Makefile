@@ -1,4 +1,4 @@
-.PHONY: all build test lint yamllint fmt check-fmt validate clean
+.PHONY: all build test lint yamllint actionlint fmt check-fmt validate clean
 
 CARGO ?= cargo
 PODMAN ?= podman
@@ -14,7 +14,7 @@ build: ## Build the sse-guard Wasm filter
 test: ## Run the classifier unit tests
 	cd $(CRATE) && $(CARGO) test
 
-lint: yamllint ## Lint the YAML files and the host and Wasm builds
+lint: yamllint actionlint ## Lint the YAML files, the workflows and the host and Wasm builds
 	cd $(CRATE) && $(CARGO) clippy --all-targets -- -D warnings
 	cd $(CRATE) && $(CARGO) clippy --target wasm32-wasip1 --release -- -D warnings
 
@@ -34,9 +34,13 @@ clean:
 	cd $(CRATE) && $(CARGO) clean
 
 YAMLLINT ?= yamllint
+ACTIONLINT ?= actionlint
 
 # yamllint reads `.yamllint.yml`, which extends `.yamllint-estate.yml`, and
 # resolves that path against the working directory, so it runs from the root.
 yamllint: ## Lint every tracked YAML file strictly
 	git ls-files --cached -- '*.yml' '*.yaml' >/dev/null
 	git ls-files -z '*.yml' '*.yaml' | xargs -0 -r $(YAMLLINT) --strict --
+
+actionlint: ## Lint the GitHub Actions workflows, including their shell scripts
+	$(ACTIONLINT)

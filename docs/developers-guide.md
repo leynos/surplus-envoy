@@ -1,5 +1,12 @@
 # Developer guide
 
+## Upstream TLS
+
+After `make build`, run `python3 -I tests/upstream_tls.py` with OpenSSL, PyYAML
+and Podman. Loopback fixtures exercise P-384 and P-256 under TLS 1.2 and RSA
+under TLS 1.3. An untrusted certificate and a trusted certificate for another
+name must both fail verification.
+
 ## Thinking-mode retry
 
 The `sse-guard` crate classifies the exact missing-`reasoning_content` error

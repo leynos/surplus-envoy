@@ -172,6 +172,7 @@ make all
 `validate` runs Envoy's own config check inside the
 `docker.io/envoyproxy/envoy:v1.39.6` image, the same image the quadlet uses.
 `make all` runs `check-fmt`, `lint`, `test`, `build` and `validate`.
+CI runs `make test` on every pull request and push to `main`.
 
 ## Licence
 

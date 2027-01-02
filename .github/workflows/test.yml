@@ -22,6 +22,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # install-yaml-lint installs yamllint with uv and expects it on PATH.
+      - name: Install uv
+        # v6.4.3
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39
+        with:
+          enable-cache: false
+
       - name: Install the YAML lint tools
         uses: leynos/shared-actions/.github/actions/install-yaml-lint@66f936f1cafbddc24cb19587aebdc7f4c8dbd555
 

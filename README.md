@@ -158,7 +158,7 @@ make all
 | ----------- | ---------------------------------------------------------- |
 | `build`     | Build the Wasm filter (release, `wasm32-wasip1`)           |
 | `test`      | Run the classifier unit tests                              |
-| `lint`      | Lint YAML, then run Clippy, denying warnings               |
+| `lint`      | Lint YAML and workflows, then run Clippy, denying warnings |
 | `fmt`       | Format the Rust sources                                    |
 | `check-fmt` | Check Rust formatting                                      |
 | `validate`  | Validate `surplus-envoy.yaml` with the built filter        |
@@ -167,12 +167,13 @@ make all
 *Table 1: Makefile targets.*
 
 `lint` needs yamllint 1.38.0 on `PATH`
-(`uv tool install 'yamllint==1.38.0'`).
+(`uv tool install 'yamllint==1.38.0'`), and actionlint.
 
 `validate` runs Envoy's own config check inside the
 `docker.io/envoyproxy/envoy:v1.39.6` image, the same image the quadlet uses.
 `make all` runs `check-fmt`, `lint`, `test`, `build` and `validate`.
-CI runs `make test` on every pull request and push to `main`.
+CI runs `make yamllint actionlint` and `make test` on every pull request and push
+to `main`.
 
 ## Licence
 
